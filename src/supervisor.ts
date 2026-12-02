@@ -9,7 +9,7 @@ import {MemoryGuard,processSnapshot,descendants,memorySample,currentMemoryGroup,
 import type {OwnedProcess,MemorySample} from './runtime-memory.ts';
 
 interface Endpoint {host:string;port:number;hostHeader:string;}
-export interface RuntimeEvent {at:string;code:string;usedMiB?:number;highMiB?:number;pressureFull?:number;}
+export interface RuntimeEvent {at:string;code:string;usedMiB?:number;workingSetMiB?:number;highMiB?:number;pressureFull?:number;}
 interface Options {
  entry:string;cwd:string;env?:NodeJS.ProcessEnv;intervalMs?:number;healthTimeoutMs?:number;unresponsiveMs?:number;
  startupTimeoutMs?:number;restartDelayMs?:number;stopTimeoutMs?:number;sampleEveryMs?:number;
@@ -40,7 +40,7 @@ export async function supervise(options:Options):Promise<number>{
   try{mkdirSync(data,{recursive:true,mode:0o700});writeFileSync(temporary,JSON.stringify({instance,providers:checkpoint}),{mode:0o600});renameSync(temporary,checkpointPath);saved=providers;}catch{log('CHECKPOINT_SAVE_FAILED');}finally{try{rmSync(temporary,{force:true});}catch{}}
  };
  const log=(code:string,sample?:MemorySample)=>{
-  const event:RuntimeEvent={at:new Date().toISOString(),code,...(sample?{usedMiB:Math.round(sample.used/1024**2),highMiB:Math.round(sample.high/1024**2),pressureFull:sample.full}:{})};
+  const event:RuntimeEvent={at:new Date().toISOString(),code,...(sample?{usedMiB:Math.round(sample.used/1024**2),workingSetMiB:Math.round((sample.workingSet??sample.used)/1024**2),highMiB:Math.round(sample.high/1024**2),pressureFull:sample.full}:{})};
   if(options.onEvent){options.onEvent(event);return;}
   console.error(`Runtime protection: ${code}`);
   try{const folder=join(resolve(env.PITCH_DATA_DIR||join(options.cwd,'.local')),'logs');mkdirSync(folder,{recursive:true,mode:0o700});const path=join(folder,'supervisor.log');if(existsSync(path)&&statSync(path).size>2*1024**2)renameSync(path,path+'.1');appendFileSync(path,JSON.stringify(event)+'\n',{mode:0o600});}catch{/* stderr remains available. */}

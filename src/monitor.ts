@@ -22,12 +22,12 @@ export class Monitor {
   private lastReclaimed=-1;
   constructor(store: Store, root: string, persistCredentials=false) { this.store = store; const vault=persistCredentials?new CredentialVault(root):undefined;this.sessions = new Map(providerIds.map(id => [id, new ProviderSession(id, root,vault)])); }
   async restoreCredentials(){await Promise.all([...this.sessions.values()].map(session=>session.restoreCredentials()));}
-  recoveryState(){return [...this.sessions.values()].map(s=>({id:s.id,mode:s.recoveryMode,nextScanAt:s.nextScanAt,cooldownUntil:s.cooldownUntil,memoryRestUntil:s.memoryRestUntil}));}
+  recoveryState(){return [...this.sessions.values()].map(s=>({id:s.id,mode:s.recoveryMode,nextScanAt:s.nextScanAt,cooldownUntil:s.cooldownUntil,memoryRestUntil:s.memoryRestUntil,loginRetryAt:s.loginRetryAt}));}
   restoreRuntimeState(input:unknown){
     if(!Array.isArray(input))return;
     for(const row of input){if(!row||!providerIds.includes(row.id)||!['AUTOMATION','MANUAL_CONTROL','PAUSED'].includes(row.mode))continue;
       const s=this.sessions.get(row.id)!;if(!s.nativeVerification.pending)s.mode=row.mode;
-      for(const key of ['nextScanAt','cooldownUntil','memoryRestUntil'] as const)if(Number.isFinite(row[key])&&row[key]>=0)s[key]=Math.min(row[key],Date.now()+7*86400000);
+      for(const key of ['nextScanAt','cooldownUntil','memoryRestUntil','loginRetryAt'] as const)if(Number.isFinite(row[key])&&row[key]>=0)s[key]=Math.min(row[key],Date.now()+7*86400000);
     }
   }
   async reclaimMemory(){
@@ -75,10 +75,6 @@ export class Monitor {
       s.nextScanAt = Date.now() + this.store.policy().intervalMinutes * 60000;
       const started=Date.now();
       try{
-        if(s.status==='LOGIN_REQUIRED' && s.hasCredentials && s.automaticLoginAllowed) {
-          const result=await s.signInStored('AUTOMATION');
-          if(result.kind!=='AUTHENTICATED' && result.kind!=='CURRENT_SESSION')return;
-        }
         for (const resource of resources.filter(r => r.provider === id)) {
           if(s.mode!=='AUTOMATION')break;await this.scanResource(s, resource);
           this.publishBlockedResources(s,resource);
@@ -122,17 +118,26 @@ export class Monitor {
       else result = await scanCouncil(page, policy, session,this.store.councilDefaults()??undefined);
       session.responses?.check();
       if(!result)throw new Error('官网读取未返回结果');
-      if(result.status==='ERROR')this.store.incidents.report(session.id,'SCAN_ERROR','官网读取返回异常，请检查运行记录和页面结构。');
+      const failedDays=result.coverage.filter(row=>row.status==='ERROR');
+      if(result.status==='ERROR'||failedDays.length)this.store.incidents.report(session.id,'SCAN_ERROR',`${resource.name}：${failedDays.length}个日期查询失败。${result.navigation||result.summary}`);
       if(/超时|timeout/i.test(result.summary)&&!result.coverage.some(row=>row.status==='READ')){const timeout=new Error('官网请求超时');timeout.name='TimeoutError';throw timeout;}
       if(result.status==='LOGIN_REQUIRED' && session.hasCredentials && session.automaticLoginAllowed && !retriedLogin) {
         const login=await session.signInStored('AUTOMATION');
+        this.store.event(`${resource.name}：${login.message}`,{level:['AUTHENTICATED','CURRENT_SESSION'].includes(login.kind)?'INFO':'WARN',provider:session.id,resourceId:resource.id,stage:'LOGIN',code:login.kind,runId,details:{status:login.kind,...(session.loginRetryAt?{nextRetryAt:new Date(session.loginRetryAt).toISOString()}:{})}});
         if(login.kind==='AUTHENTICATED' || login.kind==='CURRENT_SESSION') {
+          this.store.incidents.resolve(session.id,new Date(),'LOGIN_REQUIRED');
           return this.scanResource(session,resource,true);
         }
       }
-      if(result.status==='LOGIN_REQUIRED')session.mode='MANUAL_CONTROL';
+      if(result.status==='LOGIN_REQUIRED'){
+        if(retriedLogin)session.automaticLoginAllowed=false;
+        const message=session.hasCredentials?(session.automaticLoginAllowed?'官网登录失效，自动登录暂未完成，已延后重试；请检查登录记录。':'官网登录失效，已保存账号未能完成登录，请手动接管检查账号或安全验证。'):'官网要求登录，尚无可用的已保存账号，请在控制台保存账号并登录。';
+        this.store.incidents.report(session.id,'LOGIN_REQUIRED',message);
+        result={...result,summary:message,coverage:result.coverage.map(row=>({...row,status:'ERROR',note:message}))};if(!session.loginRetryAt||!session.automaticLoginAllowed)session.mode='MANUAL_CONTROL';
+      }
+      else if(session.status==='AUTHENTICATED')this.store.incidents.resolve(session.id,new Date(),'LOGIN_REQUIRED');
       if (resource.provider !== 'council' && session.status !== 'AUTHENTICATED') session.status = 'ANONYMOUS_READABLE';
-      if(session.mode==='AUTOMATION'&&result.coverage.some(row=>row.status==='READ')){session.attention=undefined;this.store.incidents.resolve(session.id);}
+      if(session.mode==='AUTOMATION'&&result.coverage.some(row=>row.status==='READ')&&!result.coverage.some(row=>row.status==='ERROR')){session.attention=undefined;this.store.incidents.resolve(session.id);}
       break;
     } catch (error) {
       if (error instanceof Interrupted) {this.store.event(`${resource.name}：本轮检查因人工操作中止`,{provider:session.id,resourceId:resource.id,stage,runId,code:'INTERRUPTED',details:{cancelled:true,durationMs:Date.now()-started}});return;}
@@ -170,6 +175,7 @@ export class Monitor {
     const session=this.sessions.get(id)!;if(session.nativeVerification.active)throw new Error('请先关闭普通浏览器验证窗口，再操作此网站。');if(session.restarting)throw new Error('该网站浏览器正在重启，请稍后再试');const result=await (retry?session.retrySignIn():session.signIn(input));
     this.store.event(`${id}：${result.message}`,{level:['AUTHENTICATED','CURRENT_SESSION'].includes(result.kind)?'INFO':'WARN',provider:id,stage:'LOGIN',code:result.kind,details:{status:result.kind}});
     if(result.kind==='AUTHENTICATED' || result.kind==='CURRENT_SESSION') {
+      this.store.incidents.resolve(id,new Date(),'LOGIN_REQUIRED');
       session.mode='AUTOMATION';session.nextScanAt=0;void this.scan(id).catch(()=>{});
     }
     return result;

@@ -32,8 +32,8 @@ export async function scanGgcb(page:Page,resource:Resource,policy:Policy,session
     for(let attempt=0;attempt<2;attempt++) {
       check();
       try {
-        if(attempt) {await page.waitForTimeout(1000);check();await page.reload({waitUntil:'domcontentloaded'});check();}
-        await navigateGgcbMonth(page,month,check,Math.min(30000,(options.calendarTimeout||15000)*(attempt+1)));ready=true;break;
+        if(attempt) {await page.waitForTimeout(1000);check();}
+        await navigateGgcbMonth(page,month,check,Math.min(30000,(options.calendarTimeout||20000)*(attempt+1)),attempt>0);ready=true;break;
       }catch(error) {check();lastFailure=report(error,'MONTH_LOAD',month,attempt+1,attempt===0&&!blocked(error));if(blocked(error)){stopped=true;break;}}
     }
     if(!ready) {failures++;for(const date of openDates.filter(date=>date.startsWith(month)))coverage.set(date,{date,status:'ERROR',note:`月份请求未完成；${lastFailure}；未使用旧月份结果`});if(stopped)break;continue;}
@@ -46,7 +46,7 @@ export async function scanGgcb(page:Page,resource:Resource,policy:Policy,session
       const day=new Date(`${date}T12:00:00Z`);const link=form.locator(`td.date-year-${day.getUTCFullYear()}.date-month-${day.getUTCMonth()}.date-date-${day.getUTCDate()} a`);
       try {
         if(await link.count()!==1 || !await link.isVisible())throw new GgcbCalendarError('DAY_STRUCTURE','日期标为可订但缺少可见日期按钮','检查官网日期结构；不推断无空位');
-        await loadGgcbDay(page,date,()=>link.click({timeout:options.calendarTimeout||15000}),check,options.responseTimeout||12000,options.calendarTimeout||15000);
+        await loadGgcbDay(page,date,()=>link.click({timeout:options.calendarTimeout||15000}),check,options.responseTimeout||20000,options.calendarTimeout||15000);
         const times=await form.locator('.block-picker a').evaluateAll(elements=>elements.map(el=>({text:(el as HTMLElement).innerText.trim(),value:el.getAttribute('data-value')})));
         const target=times.filter(slot=>/^18:00(?:\s|$)/.test(slot.text));
         if(target.length===1) {
@@ -63,7 +63,7 @@ export async function scanGgcb(page:Page,resource:Resource,policy:Policy,session
         const note=report(error,'DAY_LOAD',date,attempt,recoverable);coverage.set(date,{date,status:'ERROR',note:`${note}；不使用上次日期的结果`});
         if(!recoverable){stopped=true;break;}
         dayRecoveries++;
-        try {check();await page.reload({waitUntil:'domcontentloaded'});check();await navigateGgcbMonth(page,month,check,options.calendarTimeout||15000);cells=await readCells();}
+        try {check();await navigateGgcbMonth(page,month,check,options.calendarTimeout||20000,true);cells=await readCells();}
         catch(error) {check();report(error,'MONTH_RECOVERY',month,1);failures++;stopped=true;break;}
       }
      }

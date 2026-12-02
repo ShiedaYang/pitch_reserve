@@ -6,7 +6,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 
 const execute=promisify(execFile);
 export interface OwnedProcess {pid:number;ppid:number;rss:number;start:string;}
-export interface MemorySample {used:number;high:number;total:number;available:number;full:number;}
+export interface MemorySample {used:number;workingSet?:number;high:number;total:number;available:number;full:number;}
 export function descendants(rows:OwnedProcess[],root:number){
  const ids=new Set([root]);let changed=true;
  while(changed){changed=false;for(const row of rows)if(ids.has(row.ppid)&&!ids.has(row.pid)){ids.add(row.pid);changed=true;}}
@@ -28,12 +28,13 @@ export async function processSnapshot():Promise<OwnedProcess[]>{
  return rows;
 }
 export function parsePressure(text:string){return Number(/^full\s+avg10=([\d.]+)/m.exec(text)?.[1]??0);}
+export function workingSetMemory(used:number,statistics:string){const inactive=Number(/^inactive_file\s+(\d+)$/m.exec(statistics)?.[1]??0);return Math.max(0,used-inactive);}
 export function memorySample(owned:OwnedProcess[],group?:string):MemorySample{
  const total=totalmem();let available=freemem();
  if(process.platform==='linux')try{available=Number(/^MemAvailable:\s+(\d+)/m.exec(readFileSync('/proc/meminfo','utf8'))?.[1]??available/1024)*1024;}catch{}
  if(process.platform==='linux'&&group)try{
   const high=Number(readFileSync(group+'/memory.high','utf8'));const used=Number(readFileSync(group+'/memory.current','utf8'));
-  if(Number.isFinite(high)&&high>0)return {used,high,total,available,full:parsePressure(readFileSync(group+'/memory.pressure','utf8'))};
+  if(Number.isFinite(high)&&high>0){let workingSet=used;try{workingSet=workingSetMemory(used,readFileSync(group+'/memory.stat','utf8'));}catch{}return {used,workingSet,high,total,available,full:parsePressure(readFileSync(group+'/memory.pressure','utf8'))};}
  }catch{/* Unisolated launches still use the owned-process budget below. */}
  return {used:owned.reduce((sum,row)=>sum+row.rss,0),high:Math.min(total*.7,3*1024**3),total,available,full:0};
 }
@@ -46,8 +47,9 @@ export class MemoryGuard {
  stalled(now:number){return this.pendingAt!==undefined&&now-this.pendingAt>=30000;}
  reclaimed(){this.pendingAt=undefined;}
  observe(sample:MemorySample,now:number):'reclaim'|'restart'|undefined{
-  const pressured=sample.used>=sample.high*.85||sample.full>=10||sample.available<sample.total*.1;
-  const critical=sample.used>=sample.high||sample.full>=50;
+  const used=sample.workingSet??sample.used;
+  const pressured=used>=sample.high*.85||sample.full>=10||sample.available<sample.total*.1;
+  const critical=used>=sample.high||sample.full>=50;
   if(critical)this.criticalSince??=now;else this.criticalSince=undefined;
   if(this.stalled(now)||this.criticalSince!==undefined&&now-this.criticalSince>=180000)return 'restart';
   this.samples=pressured?this.samples+1:0;
