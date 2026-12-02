@@ -1,14 +1,17 @@
 import type { Page } from 'playwright';
 import type { ProviderSession } from './browser.ts';
 
+export function isCouncilBookingPage(page:Page){
+  try{const url=new URL(page.url());return url.hostname==='towerhamlets-self.achieveservice.com'&&(/\/(?:en\/)?service\/Book_a_sports_pitch\/?$/.test(url.pathname)||/^\/(?:en\/)?AchieveForms\/?$/.test(url.pathname));}catch{return false;}
+}
+
 // Reuse the existing booking wizard so saved defaults and human input survive;
 // never navigate a second tab away from the user's partially completed form.
 export async function councilUserPage(session: ProviderSession): Promise<Page | undefined> {
   if (session.id !== 'council') return;
   const pages = session.context?.pages().filter(page => {
     if (page.isClosed()) return false;
-    const url = new URL(page.url());
-    return url.hostname === 'towerhamlets-self.achieveservice.com' && (/\/(?:en\/)?service\/Book_a_sports_pitch\/?$/.test(url.pathname) || /^\/(?:en\/)?AchieveForms\/?$/.test(url.pathname));
+    return isCouncilBookingPage(page);
   }) || [];
   const ranked = [];
   for (const page of pages) {

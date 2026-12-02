@@ -33,32 +33,37 @@ export async function waitGgcbCalendar(page:Page,timeout=15000) {
 }
 export async function loadGgcbDay(page:Page,date:string,click:()=>Promise<unknown>,assertControl:()=>void,responseTimeout=12000,calendarTimeout=15000){
   const matching=new Set<Request>();let requests=0,otherDate:string|null=null,networkError:string|undefined,status:number|undefined,disposed=false,settled=false;
-  let finish!:(value:Response|GgcbCalendarError)=>void,timer:NodeJS.Timeout|undefined;
+  let latest:Request|undefined,clickDone=false;
+  let finish!:(value:Response|GgcbCalendarError)=>void,timer:NodeJS.Timeout|undefined,hardTimer:NodeJS.Timeout|undefined;
   const completed=new Promise<Response|GgcbCalendarError>(resolve=>finish=resolve);
   const settle=(value:Response|GgcbCalendarError)=>{if(!disposed&&!settled){settled=true;finish(value);}};
-  const requested=(request:Request)=>{const data=ggcbDayRequest(request);if(!data)return;requests++;if(data.date===date){if(matching.size<32)matching.add(request);}else otherDate=data.date;};
-  const failed=(request:Request)=>{if(matching.has(request)){const error=request.failure()?.errorText;networkError=error&&/^net::ERR_[A-Z_]+$/.test(error)?error:'连接中断';}};
-  const received=(response:Response)=>{
-    if(!matching.has(response.request()))return;status=response.status();
-    if(response.headers()['cf-mitigated']==='challenge'){settle(new GgcbCalendarError('DAY_VERIFICATION_REQUIRED','官网时段响应要求人工验证','停止本轮读取，请人工检查官网验证；不连续刷新',status));return;}
-    if(!response.ok()){settle(new GgcbCalendarError('DAY_HTTP_ERROR',`日期时段请求返回 HTTP ${status}`,'检查官网后台接口；不把失败响应当作没有空位',status));return;}
-    // An aborted request can be followed by a replacement for the same date.
-    // Accept only a completed body; the overall deadline also bounds finished().
-    void response.finished().then(error=>{if(error)networkError='响应正文连接中断';else settle(response);},()=>{networkError='响应正文连接中断';});
-  };
-  const closed=()=>settle(new GgcbCalendarError('BROWSER_CLOSED','时段读取期间浏览器页面已关闭','结束当前等待，由会话恢复流程继续处理'));
-  page.on('request',requested);page.on('requestfailed',failed);page.on('response',received);page.on('close',closed);
-  let stage='CLICK';
-  try{
-    assertControl();await click();assertControl();stage='RESPONSE';
-    timer=setTimeout(()=>{
+  const expire=()=>{
       const remedy='有限重载后重试同一日期；持续失败则结束本轮，不使用旧库存';
       if(!requests)settle(new GgcbCalendarError('DAY_NO_REQUEST','日期点击完成后，官网未发出时段请求',remedy));
       else if(!matching.size)settle(new GgcbCalendarError('DAY_DATE_MISMATCH',`官网时段请求日期与目标日期不一致${otherDate?`（请求日期 ${otherDate}）`:''}`,remedy));
       else if(networkError)settle(new GgcbCalendarError('DAY_NETWORK_ERROR',`日期时段请求失败（${networkError}）`,remedy,status));
       else if(status)settle(new GgcbCalendarError('DAY_BODY_TIMEOUT',`时段响应 HTTP ${status}，但正文未在期限内接收完成`,remedy,status));
       else settle(new GgcbCalendarError('TIMEOUT','已发出目标日期请求，但未在期限内收到响应',remedy));
-    },responseTimeout);
+  };
+  const arm=()=>{
+    if(settled||disposed)return;clearTimeout(timer);timer=setTimeout(expire,responseTimeout);
+  };
+  const requested=(request:Request)=>{const data=ggcbDayRequest(request);if(!data)return;requests++;if(data.date===date){if(matching.size<32){matching.add(request);latest=request;networkError=undefined;status=undefined;if(clickDone)arm();}}else otherDate=data.date;};
+  const failed=(request:Request)=>{if(request===latest){const error=request.failure()?.errorText;networkError=error&&/^net::ERR_[A-Z_]+$/.test(error)?error:'连接中断';}};
+  const received=(response:Response)=>{
+    if(response.request()!==latest||!matching.has(response.request()))return;status=response.status();
+    if(response.headers()['cf-mitigated']==='challenge'){settle(new GgcbCalendarError('DAY_VERIFICATION_REQUIRED','官网时段响应要求人工验证','停止本轮读取，请人工检查官网验证；不连续刷新',status));return;}
+    if(!response.ok()){settle(new GgcbCalendarError('DAY_HTTP_ERROR',`日期时段请求返回 HTTP ${status}`,'检查官网后台接口；不把失败响应当作没有空位',status));return;}
+    // An aborted request can be followed by a replacement for the same date.
+    // Accept only a completed body; the overall deadline also bounds finished().
+    void response.finished().then(error=>{if(response.request()!==latest)return;if(error)networkError='响应正文连接中断';else settle(response);},()=>{if(response.request()===latest)networkError='响应正文连接中断';});
+  };
+  const closed=()=>settle(new GgcbCalendarError('BROWSER_CLOSED','时段读取期间浏览器页面已关闭','结束当前等待，由会话恢复流程继续处理'));
+  page.on('request',requested);page.on('requestfailed',failed);page.on('response',received);page.on('close',closed);
+  let stage='CLICK';
+  try{
+    assertControl();await click();assertControl();stage='RESPONSE';
+    clickDone=true;if(!settled)hardTimer=setTimeout(expire,responseTimeout*2);arm();
     const response=await completed;assertControl();if(response instanceof GgcbCalendarError)throw response;
     stage='PICKER';
     await page.waitForFunction(()=>!Array.from(document.querySelectorAll('#wc-bookings-booking-form .block-picker')).some(el=>Array.from(el.closest('div')?.querySelectorAll('.blockOverlay')||[]).some(overlay=>overlay.getBoundingClientRect().height>0 && getComputedStyle(overlay).display!=='none')),undefined,{timeout:calendarTimeout}).then(handle=>handle.dispose());
@@ -69,7 +74,7 @@ export async function loadGgcbDay(page:Page,date:string,click:()=>Promise<unknow
     assertControl();
     if(error instanceof Error&&error.name==='TimeoutError'&&!(error instanceof GgcbCalendarError))throw new GgcbCalendarError(stage==='CLICK'?'DAY_CLICK_TIMEOUT':'DAY_UI_TIMEOUT',stage==='CLICK'?'日期按钮未能在期限内完成点击':'时段响应已完成，但页面加载遮罩未消失','有限恢复后重试；不读取旧时段',stage==='PICKER'?status:undefined);
     throw error;
-  }finally{disposed=true;clearTimeout(timer);page.off('request',requested);page.off('requestfailed',failed);page.off('response',received);page.off('close',closed);}
+  }finally{disposed=true;clearTimeout(timer);clearTimeout(hardTimer);page.off('request',requested);page.off('requestfailed',failed);page.off('response',received);page.off('close',closed);}
 }
 export async function ggcbMonth(page:Page) {
   const title=(await page.locator('#wc-bookings-booking-form .ui-datepicker-title').innerText()).replace(/\s+/g,' ').trim();
@@ -78,7 +83,7 @@ export async function ggcbMonth(page:Page) {
   if(!match || month<0)throw new Error('GGCB日历月份标题未识别');
   return `${match[2]}-${String(month+1).padStart(2,'0')}`;
 }
-export async function navigateGgcbMonth(page:Page,target:string,assertControl:()=>void,timeout=15000) {
+export async function navigateGgcbMonth(page:Page,target:string,assertControl:()=>void,timeout=15000,reload=false) {
   let fail!:(error:Error)=>void,lastStatus:number|undefined;
   const failed=new Promise<never>((_,reject)=>{fail=reject;});void failed.catch(()=>{});
   const response=(response:Response)=>{
@@ -96,6 +101,7 @@ export async function navigateGgcbMonth(page:Page,target:string,assertControl:()
   page.on('response',response);page.on('requestfailed',requestFailed);
   const ready=()=>Promise.race([waitGgcbCalendar(page,timeout),failed]);
   try{
+  if(reload){assertControl();await page.reload({waitUntil:'domcontentloaded'});assertControl();}
   for(let moves=0;moves<5;moves++) {
     assertControl();await ready();const month=await ggcbMonth(page);if(month===target)return;
     const next=page.locator('#wc-bookings-booking-form').getByRole('button',{name:month<target?'Next Month':'Previous Month'});

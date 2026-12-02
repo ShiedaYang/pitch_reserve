@@ -6,7 +6,7 @@ import {randomUUID} from 'node:crypto';
 import {rename,rm} from 'node:fs/promises';
 import { loginUrls,resources } from './domain.ts';
 import {NativeVerification,verificationBrowser} from './native-verification.ts';
-import { councilUserPage } from './council-page.ts';
+import { councilUserPage,isCouncilBookingPage } from './council-page.ts';
 import {parseCredentials,authSignals,submitLogin} from './auth.ts';
 import type {Credentials,LoginResult} from './auth.ts';
 import type {CredentialVault} from './credential-vault.ts';
@@ -35,9 +35,8 @@ export class ProviderSession {
   cooldownUntil=0;
   reportedResponse?:WebsiteResponseError;
   readonly retainedCalendars=new WeakSet<Page>();
-  private readonly documentLoadedAt=new WeakMap<Page,number>();
   memoryRestUntil=0;
-  get scanNotBefore(){return Math.max(this.memoryRestUntil,this.id==='playfootball'?Math.max(this.cooldownUntil,this.responses?.issue?.retryAt??0):0);}
+  get scanNotBefore(){return Math.max(this.memoryRestUntil,this.loginRetryAt,this.id==='playfootball'?Math.max(this.cooldownUntil,this.responses?.issue?.retryAt??0):0);}
   get unreportedResponse(){const issue=this.responses?.issue;return issue&&issue!==this.reportedResponse&&(issue.kind==='HUMAN_VERIFICATION'||issue.retryAt!>Date.now())?issue:undefined;}
   nativeVerification:NativeVerification;
   responses?:PlayFootballResponses;
@@ -85,9 +84,11 @@ export class ProviderSession {
   loginPage?:Page;
   loginResult?:LoginResult;
   automaticLoginAllowed=false;
+  loginRetryAt=0;
+  private loginFailures=0;
   get hasCredentials() {return !!this.#credentials;}
   get savedUsername() {return this.#savedUsername;}
-  async forgetCredentials() {this.#credentialGeneration++;this.#credentials=undefined;this.automaticLoginAllowed=false;this.loginResult=undefined;await this.vault?.remove(this.id);this.hasSavedCredentials=false;this.#savedUsername=undefined;this.credentialError=undefined;}
+  async forgetCredentials() {this.#credentialGeneration++;this.#credentials=undefined;this.automaticLoginAllowed=false;this.loginRetryAt=0;this.loginFailures=0;this.loginResult=undefined;await this.vault?.remove(this.id);this.hasSavedCredentials=false;this.#savedUsername=undefined;this.credentialError=undefined;}
   async restoreCredentials() {
     try{this.#credentials=await this.vault?.load(this.id);this.hasSavedCredentials=this.hasCredentials;this.#savedUsername=this.#credentials?.username;this.automaticLoginAllowed=this.hasCredentials;}
     catch{this.credentialError='本地凭据无法读取或解密，请重新保存账号。';}
@@ -98,7 +99,7 @@ export class ProviderSession {
     this.mode='MANUAL_CONTROL';await this.job?.catch(()=>{});
     this.recordManualActivity();
     if(generation!==this.#credentialGeneration)throw new Interrupted('已暂停，等待人工接管');
-    this.#credentials=credentials;this.automaticLoginAllowed=true;
+    this.#credentials=credentials;this.automaticLoginAllowed=true;this.loginRetryAt=0;this.loginFailures=0;
     return this.exclusive(async()=>{
       if(this.vault) {
         try{await this.vault.save(this.id,credentials);if(generation===this.#credentialGeneration){this.hasSavedCredentials=true;this.#savedUsername=credentials.username;this.credentialError=undefined;}}
@@ -119,8 +120,8 @@ export class ProviderSession {
     const revision=this.modeRevision;
     const assertControl=()=>{if(this.mode!==expectedMode || this.modeRevision!==revision || this.#credentials!==credentials)throw new Interrupted('已暂停，等待人工接管');};
     assertControl();const context=await this.getContext();assertControl();
-    if(this.manualPage && !this.manualPage.isClosed() && (await authSignals(this.manualPage,this.id)).authenticated) {
-      this.status='AUTHENTICATED';await this.saveSession();
+    if(expectedMode!=='AUTOMATION' && this.manualPage && !this.manualPage.isClosed() && (await authSignals(this.manualPage,this.id)).authenticated) {
+      this.status='AUTHENTICATED';this.loginRetryAt=0;this.loginFailures=0;await this.saveSession();
       return this.loginResult={kind:'CURRENT_SESSION',message:'官网已有登录会话；新账号将在下次登录时使用。'};
     }
     try {
@@ -130,16 +131,25 @@ export class ProviderSession {
       this.manualPage=this.loginPage;await this.loginPage.bringToFront();
       const result=await submitLogin(this.loginPage,this.id,credentials,assertControl,action=>this.webAction(action,assertControl));
       this.loginResult=result;
-      if(result.kind==='AUTHENTICATED' || result.kind==='CURRENT_SESSION') {this.status='AUTHENTICATED';await this.saveSession();}
+      if(result.kind==='AUTHENTICATED' || result.kind==='CURRENT_SESSION') {
+        this.status='AUTHENTICATED';this.loginFailures=0;this.loginRetryAt=0;this.automaticLoginAllowed=true;
+        if(this.id==='council'&&expectedMode==='AUTOMATION'){
+          for(const page of context.pages())if(page!==this.loginPage&&isCouncilBookingPage(page)){await page.close().catch(()=>{});assertControl();}
+          for(const [key,page] of this.pages)if(page.isClosed())this.pages.delete(key);
+        }
+        await this.saveSession();
+      }
+      else if(result.kind==='FAILED'&&expectedMode==='AUTOMATION')this.deferLogin();
       else {this.status='LOGIN_REQUIRED';this.automaticLoginAllowed=false;this.mode='MANUAL_CONTROL';this.recordManualActivity();}
       return result;
     } catch(error) {
       if(error instanceof Interrupted)throw error;
       if(error instanceof WebsiteResponseError&&expectedMode==='AUTOMATION')throw error;
-      this.mode='MANUAL_CONTROL';this.recordManualActivity();this.automaticLoginAllowed=false;this.status='UNKNOWN';
+      if(expectedMode==='AUTOMATION')this.deferLogin();else{this.mode='MANUAL_CONTROL';this.recordManualActivity();this.automaticLoginAllowed=false;this.status='UNKNOWN';}
       return this.loginResult={kind:'FAILED',message:'自动登录未完成，请在专用浏览器检查页面后重试。'};
     }
   }
+  private deferLogin(){this.status='LOGIN_REQUIRED';this.loginRetryAt=Date.now()+Math.min(60,5*2**Math.min(this.loginFailures++,4))*60000;this.nextScanAt=Math.max(this.nextScanAt,this.loginRetryAt);}
   constructor(id: ProviderId, root: string, vault?:CredentialVault,clock:WebActionClock=webActionClock) { this.id = id; this.root = root;this.vault=vault;this.actionClock=clock;this.responses=id==='playfootball'?new PlayFootballResponses():undefined;this.nativeVerification=new NativeVerification(root,id);if(this.nativeVerification.pending){this.mode='MANUAL_CONTROL';this.needsHumanVerification=true;this.attention={kind:'HUMAN_VERIFICATION',message:'普通浏览器验证中：请完成验证并关闭该专用窗口，随后自动接回只读监测。',at:new Date().toISOString()};} }
   async trackManualActivity(context:BrowserContext){
     await context.exposeBinding('__pitchManualActivity',()=>this.recordManualActivity());
@@ -207,21 +217,20 @@ export class ProviderSession {
   }
   async page(resource: Resource): Promise<Page> {
     this.assertAutomatic();
-    if(this.verifiedPage&&!this.verifiedPage.isClosed()&&this.verifiedPage.url()===resource.url){const page=this.verifiedPage;this.verifiedPage=undefined;this.retainedCalendars.delete(page);this.documentLoadedAt.set(page,Date.now());this.pages.set(resource.id,page);return page;}
+    if(this.verifiedPage&&!this.verifiedPage.isClosed()&&this.verifiedPage.url()===resource.url){const page=this.verifiedPage;this.verifiedPage=undefined;this.retainedCalendars.delete(page);this.pages.set(resource.id,page);return page;}
     if (resource.provider === 'council') {
       const current = await councilUserPage(this); this.assertAutomatic();
       if (current) return current;
     }
     const context = await this.getContext(); this.assertAutomatic();
     let page = this.pages.get(resource.id);
-    if(resource.provider==='playfootball'&&page&&!page.isClosed()&&page.url()===resource.url&&Date.now()-(this.documentLoadedAt.get(page)??0)<86400000){
+    if(resource.provider==='playfootball'&&page&&!page.isClosed()&&page.url()===resource.url){
       if(await page.locator('.bookings-calendar-picker:visible').count()>0){this.assertAutomatic();this.responses?.check();this.retainedCalendars.add(page);return page;}
       if((await authSignals(page,this.id)).challenge)return page;
     }
     if (!page || page.isClosed()) { page = await context.newPage(); this.pages.set(resource.id, page); }
     this.retainedCalendars.delete(page);
     this.assertAutomatic(); await this.webAction(()=>page!.goto(resource.url, { waitUntil: 'domcontentloaded' })); this.assertAutomatic();
-    this.documentLoadedAt.set(page,Date.now());
     return page;
   }
   async reopenResource(resource:Resource){
@@ -328,7 +337,7 @@ export class ProviderSession {
       const readable=!this.needsHumanVerification&&await page.locator('#booking_day_selector:visible,#time_selector:visible,.bookings-calendar:visible,.bookings-calendar-date:visible,.booking-slot:visible,[data-date]:visible,.booking-calendar:visible').count()>0;
       if(wasChallenge&&readable)this.lastHumanVerifiedAt=Date.now();
       this.status = signals.password ? 'LOGIN_REQUIRED' : signals.authenticated ? 'AUTHENTICATED' : readable?'ANONYMOUS_READABLE':'UNKNOWN';
-      if (this.status === 'AUTHENTICATED') this.automaticLoginAllowed=this.hasCredentials;
+      if (this.status === 'AUTHENTICATED') {this.automaticLoginAllowed=this.hasCredentials;this.loginRetryAt=0;this.loginFailures=0;}
       if(this.status==='AUTHENTICATED'||this.status==='ANONYMOUS_READABLE')await this.saveSession();
       return this.status;
     });

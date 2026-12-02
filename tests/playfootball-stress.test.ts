@@ -40,12 +40,14 @@ test('fifty repeat calendar reads retain the loaded page instead of navigating f
   assert.equal(navigations,1,'repeat reads must use the calendar controls without a full document reload');
 });
 
-test('a retained calendar document is refreshed after a day without altering the action gap',async t=>{
+test('a readable retained calendar survives a week without an arbitrary daily document reload',async t=>{
   let now=Date.now(),time=0,navigations=0,url='about:blank';t.mock.method(Date,'now',()=>now);
   const resource=resources[2],page={isClosed:()=>false,url:()=>url,locator:()=>({count:async()=>1}),goto:async()=>{navigations++;url=resource.url;}};
   const session=new ProviderSession('playfootball','.local/test-unused',undefined,{now:()=>time,sleep:async ms=>{time+=ms;}});session.getContext=async()=>({newPage:async()=>page} as any);
   await session.page(resource);now+=86400000-1;await session.page(resource);assert.equal(navigations,1);
-  now+=2;await session.page(resource);assert.equal(navigations,2);assert.ok(time>=10000);
+  now+=2;await session.page(resource);assert.equal(navigations,1);
+  for(let day=0;day<7;day++){now+=86400000;await session.page(resource);}
+  assert.equal(navigations,1,'week controls refresh inventory without renewing the entire document');
 });
 
 test('one thousand concurrent scheduler ticks cannot overlap venue scans',async t=>{

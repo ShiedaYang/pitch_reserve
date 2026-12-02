@@ -2,7 +2,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {chromium} from 'playwright';
 import {scanGgcb} from '../src/adapters/ggcb.ts';
-import {ggcbReleaseDate,loadGgcbDay} from '../src/adapters/ggcb-calendar.ts';
+import {ggcbReleaseDate,loadGgcbDay,navigateGgcbMonth} from '../src/adapters/ggcb-calendar.ts';
+import {EventEmitter} from 'node:events';
 import {ProviderSession,Interrupted} from '../src/browser.ts';
 import {initialPolicy,resources} from '../src/domain.ts';
 import {Store} from '../src/store.ts';
@@ -15,6 +16,42 @@ test('GGCB release dates use the London calendar across month/year boundaries',(
   assert.equal(ggcbReleaseDate('2026-11-02'),'2026-10-25');
   assert.equal(ggcbReleaseDate('2026-12-16'),'2026-11-24');
   assert.equal(ggcbReleaseDate('2027-01-04'),'2026-12-25');
+});
+
+test('GGCB gives a same-date replacement request its own bounded response deadline',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const page=new EventEmitter() as any,date='2026-12-03';
+ page.waitForFunction=async()=>({dispose:async()=>{}});page.locator=()=>({evaluate:async()=>date});
+ const request=()=>({url:()=> 'https://ggcb.co.uk/wp-admin/admin-ajax.php',postData:()=>new URLSearchParams({action:'wc_bookings_get_blocks',form:'wc_bookings_field_start_date_year=2026&wc_bookings_field_start_date_month=12&wc_bookings_field_start_date_day=3'}).toString(),failure:()=>({errorText:'net::ERR_ABORTED'})});
+ const first=request(),replacement=request();
+ const reading=loadGgcbDay(page,date,async()=>{page.emit('request',first);page.emit('requestfailed',first);setTimeout(()=>{page.emit('request',replacement);setTimeout(()=>page.emit('response',{request:()=>replacement,status:()=>200,ok:()=>true,headers:()=>({}),finished:async()=>null}),35);},20);},()=>{},40,40);
+ void reading.catch(()=>{});await new Promise(resolve=>setImmediate(resolve));t.mock.timers.tick(20);await new Promise(resolve=>setImmediate(resolve));t.mock.timers.tick(35);await reading;
+ assert.equal(page.listenerCount('request'),0);assert.equal(page.listenerCount('response'),0);
+});
+
+test('GGCB cannot extend its total deadline indefinitely with replacement requests',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});const page=new EventEmitter() as any;
+ const request=()=>({url:()=> 'https://ggcb.co.uk/wp-admin/admin-ajax.php',postData:()=>new URLSearchParams({action:'wc_bookings_get_blocks',form:'wc_bookings_field_start_date_year=2026&wc_bookings_field_start_date_month=12&wc_bookings_field_start_date_day=3'}).toString()});
+ let failure:any;const reading=loadGgcbDay(page,'2026-12-03',async()=>{page.emit('request',request());for(let i=1;i<6;i++)setTimeout(()=>page.emit('request',request()),i*15);},()=>{},40,40);void reading.catch(error=>{failure=error;});
+ try{await new Promise(resolve=>setImmediate(resolve));for(let i=0;i<8;i++){t.mock.timers.tick(10);await new Promise(resolve=>setImmediate(resolve));}assert.equal(failure?.code,'TIMEOUT');await assert.rejects(reading);assert.equal(page.listenerCount('request'),0);}finally{page.emit('close');}
+});
+
+test('GGCB observes an initial month HTTP failure before its recovery reload completes',async()=>{
+ const browser=await chromium.launch({channel:process.env.PITCH_BROWSER_CHANNEL||(process.platform==='win32'?'msedge':undefined),headless:true,chromiumSandbox:true});
+ try{const page=await browser.newPage();let months=0;
+  await page.route('**/*',route=>{if(new URL(route.request().url()).searchParams.has('wc-ajax')){months++;return route.fulfill({status:503,json:{}});}return route.fulfill({contentType:'text/html',body:'<div id="wc-bookings-booking-form"><div class="wc-bookings-date-picker"><span class="ui-datepicker-title">NOVEMBER 2026</span><table><td class="date-year-2026"></td></table><div class="blockOverlay" style="display:block;height:10px"></div></div></div><script>fetch("/?wc-ajax=wc_bookings_find_booked_day_blocks")</script>'});});
+  const initial=page.waitForResponse(r=>new URL(r.url()).searchParams.has('wc-ajax'));await page.goto(resources[0].url);await initial;
+  await assert.rejects(()=>navigateGgcbMonth(page,'2026-11',()=>{},500,true),(error:any)=>error.code==='MONTH_HTTP_ERROR'&&error.httpStatus===503);assert.equal(months,2);assert.equal((page as any).listenerCount('requestfailed'),0);
+ }finally{await browser.close();}
+});
+
+test('GGCB partial read failures remain administrator incidents instead of being resolved by one successful date',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:new Date('2026-10-27T12:00:00Z')});
+ const browser=await chromium.launch({channel:process.env.PITCH_BROWSER_CHANNEL||(process.platform==='win32'?'msedge':undefined),headless:true,chromiumSandbox:true});const store=new Store(':memory:'),monitor=new Monitor(store,'.local/test-unused');
+ try{const page=await browser.newPage();await page.route('**/*',route=>{if(route.request().method()==='POST'){const form=new URLSearchParams(new URLSearchParams(route.request().postData()||'').get('form')||'');return form.get('wc_bookings_field_start_date_day')==='2'?route.fulfill({body:'<li>No blocks available.</li>'}):route.fulfill({status:503,body:'fixture failure'});}return route.fulfill({contentType:'text/html',body:fixture(false).replace('let month=9;','let month=10;')});});await page.goto(resources[0].url);
+  store.savePolicy({...initialPolicy(),lookahead:null,dateFrom:'2026-11-02',dateTo:'2026-11-03'});const session=monitor.sessions.get('ggcb')!;session.page=async()=>page;await monitor.scanResource(session,resources[0]);
+  const result=store.latest('ggcb-half')!.result;assert.equal(result.status,'PARTIAL');assert.equal(result.coverage.filter(c=>c.status==='READ').length,1);assert.equal(store.incidents.list(true).find(i=>i.provider==='ggcb')?.kind,'SCAN_ERROR');assert.match(store.incidents.list(true)[0].message,/503/);
+ }finally{await browser.close();store.close();}
 });
 
 function fixture(rule:boolean) {return `<p>${rule?'The dates for the following month are only released 7 days prior.':''}</p>

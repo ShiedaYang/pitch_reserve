@@ -130,7 +130,7 @@ process.on('message',(message:any)=>{
  if(message?.type!=='reclaim'||reclaiming||stopping)return;
  reclaiming=true;
  const sample=message.sample;
- if(sample&&[sample.used,sample.high,sample.available,sample.full].every(Number.isFinite))store.event(`内存压力：已用 ${Math.round(sample.used/1024**2)} MiB，软阈值 ${Math.round(sample.high/1024**2)} MiB，可用 ${Math.round(sample.available/1024**2)} MiB，停顿 ${sample.full}%`,{level:'WARN',stage:'RUNTIME',code:'MEMORY_PRESSURE'});
+ if(sample&&[sample.used,sample.high,sample.available,sample.full].every(Number.isFinite))store.event(`内存压力：已用 ${Math.round(sample.used/1024**2)} MiB，工作集 ${Math.round((sample.workingSet??sample.used)/1024**2)} MiB，软阈值 ${Math.round(sample.high/1024**2)} MiB，可用 ${Math.round(sample.available/1024**2)} MiB，停顿 ${sample.full}%`,{level:'WARN',stage:'RUNTIME',code:'MEMORY_PRESSURE'});
  void monitor.reclaimMemory().then(released=>{if(!released)store.event('暂无可回收的自动浏览器，人工接管窗口保留',{level:'WARN',stage:'RUNTIME',code:'MEMORY_RECLAIM_DEFERRED'});if(process.connected)process.send?.({type:'reclaimed',released},()=>{});})
   .catch(()=>{store.event('浏览器内存回收未完成，交由独立监护进程恢复',{level:'ERROR',stage:'RUNTIME',code:'BROWSER_RECYCLE_STALLED'});if(process.connected)process.send?.({type:'reclaim-failed'},()=>{});})
   .finally(()=>{reclaiming=false;});

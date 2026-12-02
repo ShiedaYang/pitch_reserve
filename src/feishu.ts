@@ -142,10 +142,12 @@ export class FeishuIntegration {
       const names:Record<string,string>={ggcb:'GGCB',council:'Tower Hamlets',playfootball:'PlayFootball',feishu:'飞书发送',system:'控制台运行保护'};
       const lines=[`网站 / 模块：${names[row.provider]??row.provider}`,`发现时间：${new Date(row.opened_at).toLocaleString('zh-CN',{timeZone:'Europe/London',hour12:false})}（伦敦时间）`,`问题：${row.message}`,'请管理员打开控制台检查运行记录；如遇人机验证，请人工完成验证。'];
       const post={zh_cn:{title:'场地监测需要管理员处理',content:lines.map(text=>[{tag:'text',text}])}};
-      try{for(const recipient of settings.adminRecipients?.filter(recipient=>recipient.enabled)??[])await this.sendOne({id:row.id},recipient,settings,client,allowed,post);
+      try{const recipients=settings.adminRecipients?.filter(recipient=>recipient.enabled)??[];if(!recipients.length)throw new FeishuError('尚未配置启用的管理员收件人');for(const recipient of recipients)await this.sendOne({id:row.id},recipient,settings,client,allowed,post);
         if(!allowed())return;this.store.db.prepare("UPDATE feishu_admin_notifications SET status='SENT',last_error=NULL WHERE id=?").run(row.id);this.#adminError=null;
+        this.store.event('飞书管理员通知已确认送达',{provider:'feishu',stage:'ADMIN_DELIVERY',code:'ADMIN_DELIVERED',runId:`incident-${row.id}`,details:{sent:recipients.length}});
       }catch(error){const message=error instanceof FeishuError||error instanceof UncertainDelivery?error.message:'管理员通知发送未确认';this.#adminError=message;
         this.store.db.prepare('UPDATE feishu_admin_notifications SET status=?,attempts=attempts+1,next_attempt_at=?,last_error=? WHERE id=?').run(error instanceof UncertainDelivery?'REVIEW_REQUIRED':'FAILED',new Date(this.clock().getTime()+Math.min(3600000,60000*2**Math.min(row.attempts,6))).toISOString(),message,row.id);
+        this.store.event('飞书管理员通知尚未确认送达',{level:'ERROR',provider:'feishu',stage:'ADMIN_DELIVERY',code:'ADMIN_FAILED',runId:`incident-${row.id}`,details:{reason:message,failed:1}});
       }
     }
   }

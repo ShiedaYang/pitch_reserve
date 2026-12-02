@@ -4,9 +4,17 @@ import {mkdtemp,writeFile,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawn} from 'node:child_process';
-import {MemoryGuard,descendants,parsePressure} from '../src/runtime-memory.ts';
+import {MemoryGuard,descendants,parsePressure,workingSetMemory} from '../src/runtime-memory.ts';
 import {supervise} from '../src/supervisor.ts';
 const fixtureEnv=(root:string)=>({...process.env,PITCH_DATA_DIR:join(root,'data'),NOTIFY_SOCKET:''});
+
+test('reclaimable file cache alone does not recycle healthy browser sessions',()=>{
+ assert.equal(workingSetMemory(100,'anon 40\ninactive_file 60\n'),40);assert.equal(workingSetMemory(100,''),100);assert.equal(workingSetMemory(100,'inactive_file -1\n'),100);assert.equal(workingSetMemory(100,'inactive_file 200\n'),0);
+ const guard=new MemoryGuard(),sample={used:92,workingSet:40,high:100,total:1000,available:300,full:0};
+ assert.equal(guard.observe(sample,0),undefined);assert.equal(guard.observe(sample,30000),undefined);
+ assert.equal(guard.observe(sample,240000),undefined);
+ assert.equal(guard.observe({...sample,full:60},300000),undefined);assert.equal(guard.observe({...sample,full:60},330000),'reclaim');
+});
 
 test('memory protection acts before the soft limit, waits between reclamations, and escalates a stuck reclamation',()=>{
  const guard=new MemoryGuard();const sample={used:88,high:100,total:1000,available:500,full:0};
