@@ -315,3 +315,14 @@ test('GGCB cancels a pending body immediately when memory reclamation closes its
   assert.ok(cancelled instanceof Interrupted,'page closure must cancel the pending read without waiting for its response deadline');assert.equal(await reclaim,true);await assert.rejects(reading,Interrupted);assert.equal(session.context,undefined);assert.equal(session.mode,'AUTOMATION');
  }finally{await reclaim?.catch(()=>{});session.mode='PAUSED';await session.close().catch(()=>{});await rm(root,{recursive:true,force:true});if(previous===undefined)delete process.env.PITCH_HEADLESS;else process.env.PITCH_HEADLESS=previous;}
 });
+
+test('GGCB waits for the month cells when the header updates before the calendar redraws',async()=>{
+  const browser=await chromium.launch({channel:process.env.PITCH_BROWSER_CHANNEL||(process.platform==='win32'?'msedge':undefined),headless:true,chromiumSandbox:true});
+  try{
+    const page=await browser.newPage();
+    await page.setContent(fixture(false).replace('month=10;render();','month=10;document.querySelector(".ui-datepicker-title").textContent="November 2026";setTimeout(render,450);return;'));
+    await navigateGgcbMonth(page,'2026-11',()=>{},2000);
+    assert.equal(await page.locator('td.date-month-10').count(),2);
+    assert.equal(await page.locator('td.date-month-9').count(),0);
+  }finally{await browser.close();}
+});

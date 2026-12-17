@@ -25,7 +25,16 @@ export class Store {
     this.incidents=new IncidentLog(this.db);
     // Seed the existing latest inventory once as well: upgrading must not omit already observed availability.
     this.db.exec('BEGIN IMMEDIATE');
-    try{for(const resource of resources){const latest=this.latest(resource.id);if(latest)this.notifications.observe(resource,latest.result,this.policy(),latest.at);}this.db.exec('COMMIT');}
+    try{
+      // Backfill only from retained evidence. Keep one timestamp per venue
+      // independently of the rolling 400 scans and never reuse old inventory.
+      this.db.exec(`INSERT OR IGNORE INTO config(key,value)
+        SELECT 'last-read:'||resource,max(at) FROM scans
+        WHERE EXISTS (SELECT 1 FROM json_each(scans.result,'$.coverage') WHERE json_extract(value,'$.status')='READ')
+        GROUP BY resource`);
+      for(const resource of resources){const latest=this.latest(resource.id);if(latest)this.notifications.observe(resource,latest.result,this.policy(),latest.at);}
+      this.db.exec('COMMIT');
+    }
     catch(error){this.db.exec('ROLLBACK');throw error;}
   }
   policy(now = new Date()): Policy {
@@ -46,10 +55,17 @@ export class Store {
     const normalized=normalizeScanResult(result);this.db.exec('BEGIN IMMEDIATE');
     try{
       this.db.prepare('INSERT INTO scans (resource,at,result) VALUES (?,?,?)').run(resource.id,now.toISOString(),JSON.stringify(normalized));
+      if(normalized.coverage.some(day=>day.status==='READ')){
+        this.db.prepare('INSERT OR REPLACE INTO config(key,value) VALUES(?,?)').run('last-read:'+resource.id,now.toISOString());
+      }
       this.notifications.observe(resource,normalized,this.policy(),now.toISOString(),now);
       this.db.exec('DELETE FROM scans WHERE id NOT IN (SELECT id FROM scans ORDER BY id DESC LIMIT 400)');
       this.db.exec('COMMIT');
     }catch(error){this.db.exec('ROLLBACK');throw error;}
+  }
+  lastReadAt(resourceId:string){
+    const row=this.db.prepare('SELECT value FROM config WHERE key=?').get('last-read:'+resourceId);
+    return typeof row?.value==='string'?row.value:null;
   }
   latest(resourceId: string): { at: string; result: ScanResult } | null {
     const row = this.db.prepare('SELECT at,result FROM scans WHERE resource=? ORDER BY id DESC LIMIT 1').get(resourceId) as { at: string; result: string } | undefined;

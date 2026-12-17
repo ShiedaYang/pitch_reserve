@@ -65,3 +65,109 @@ test('a temporary automatic login failure backs off without disabling saved cred
   assert.equal(await session.resumeAfterInactivity(),true);assert.equal(session.loginRetryAt,0);assert.equal(session.nextScanAt,0,'manual login recovery must clear an obsolete retry delay');
  }finally{await browser.close();store.close();}
 });
+
+test('Council Before you begin stays in handoff until a protected page returns, even after days of idle checks',async t=>{
+  const browser=await launch(),store=new Store(':memory:'),monitor=new Monitor(store,'.local/test-unused');
+  const council=monitor.sessions.get('council')!;
+  for(const s of monitor.sessions.values())if(s!==council)s.mode='PAUSED';
+  const now=t.mock.method(Date,'now',()=>Date.parse('2026-12-04T12:00:00Z'));
+  try{
+    const page=await browser.newPage();let visits=0;
+    await page.route('**/*',route=>{visits++;return route.fulfill({contentType:'text/html',body:'<h1>Before you begin</h1>'});});
+    await page.goto(resources[1].url);council.context=page.context();council.saveSession=async()=>{};
+    council.vault={load:async()=>({username:'fixture@example.invalid',password:'fixture-only'})} as any;await council.restoreCredentials();
+    let logins=0;
+    council.signInStored=async()=>{logins++;council.automaticLoginAllowed=false;council.mode='MANUAL_CONTROL';return {kind:'MANUAL_REQUIRED',message:'fixture'};};
+    await monitor.tick();
+    for(const seconds of [65,130,195,86400,7*86400,13*86400]){
+      now.mock.mockImplementation(()=>Date.parse('2026-12-04T12:00:00Z')+seconds*1000);
+      await monitor.tick();
+    }
+    const events=store.eventPage({provider:'council'}).items;
+    assert.equal(events.filter(e=>e.code==='LOGIN_REQUIRED').length,1);
+    assert.equal(events.filter(e=>e.code==='IDLE_RESUMED').length,0);
+    assert.equal(visits,1);assert.equal(logins,1);assert.equal(council.status,'LOGIN_REQUIRED');
+    assert.equal(council.mode,'MANUAL_CONTROL');assert.equal(store.incidents.list(true).length,1);
+    await page.setContent('<p>Loading</p>');council.nextIdleCheckAt=0;
+    assert.equal(await council.resumeAfterInactivity(),false,'unknown pages do not prove a login');
+    await page.setContent('<a href="/logout">Log out</a>');council.nextIdleCheckAt=0;
+    await monitor.tick();
+    assert.equal(council.mode,'AUTOMATION');assert.equal(store.incidents.list(true).length,0);
+    assert.equal(logins,1);assert.equal(council.automaticLoginAllowed,true);
+  }finally{store.close();await browser.close();}
+});
+
+test('DNS outages back off across scans, forced scans and recovery, then reset after a successful navigation',async t=>{
+  const store=new Store(':memory:'),monitor=new Monitor(store,'.local/test-unused');
+  const session=monitor.sessions.get('ggcb')!;let calls=0,now=Date.now();
+  t.mock.method(Date,'now',()=>now);t.mock.method(console,'error',()=>{});
+  const dns=async()=>{calls++;throw new Error('net::ERR_NAME_NOT_RESOLVED');};
+  session.page=dns;
+  try{
+    for(const [i,minutes] of [1,2,4,8,16,30,30].entries()){
+      await monitor.scan('ggcb');assert.equal(calls,i+1);
+      assert.equal(session.nextScanAt-now,minutes*60000);
+      const recovered=new Monitor(store,'.local/test-unused');recovered.restoreRuntimeState(monitor.recoveryState());
+      assert.equal(recovered.sessions.get('ggcb')!.scanNotBefore,session.nextScanAt);
+      now=session.nextScanAt-1;await monitor.scan('ggcb');assert.equal(calls,i+1);now++;
+    }
+    session.page=async()=>({locator(){throw new Error('calendar unavailable');}} as any);
+    await monitor.scan('ggcb');now=session.nextScanAt;
+    session.page=dns;await monitor.scan('ggcb');assert.equal(session.nextScanAt-now,60000);
+  }finally{store.close();}
+});
+
+test('a cleared PlayFootball challenge needs a readable venue calendar, then resumes without refreshing it',async()=>{
+  const browser=await launch(),session=new ProviderSession('playfootball','.local/test-unused');
+  try{
+    const page=await browser.newPage();let navigations=0;
+    session.context=page.context();session.saveSession=async()=>{};
+    await page.route('**/*',route=>{navigations++;return route.fulfill({contentType:'text/html',body:'<h1>Verify you are human</h1>'});});
+    await page.goto(resources[2].url);session.pages.set(resources[2].id,page);
+    await session.requireManual('HUMAN_VERIFICATION','fixture',page);
+    session.lastManualActivityAt=Date.now()-61000;
+    await page.setContent('<a href="/logout">Log out</a><p>Loading</p>');
+    assert.equal(await session.resumeAfterInactivity(),false);
+    await page.evaluate(()=>history.replaceState(null,'','?view=calendar#week'));
+    await page.setContent('<button class="bookings-calendar-picker">Calendar</button>');session.nextIdleCheckAt=0;
+    assert.equal(await session.resumeAfterInactivity(),true);
+    assert.equal(await session.page(resources[2]),page);assert.equal(navigations,1);
+  }finally{await browser.close();}
+});
+
+test('last read is per venue and survives rotation of failed and unreleased scans',()=>{
+  const store=new Store(':memory:');
+  try{
+    const at=new Date('2026-12-16T23:53:59.946Z');
+    store.saveScan(resources[0],{status:'PARTIAL',observations:[],summary:'fixture',coverage:[{status:'READ',date:'2026-12-17',note:'fixture'}]},at);
+    for(let i=0;i<401;i++)store.saveScan(resources[0],{status:'PARTIAL',observations:[],summary:'fixture',coverage:[{status:'OUTSIDE_RELEASE_WINDOW',date:'2027-01-04',note:'fixture'}]});
+    const state=new Monitor(store,'.local/test-unused').state();
+    assert.equal(state.resources[0].lastReadAt,at.toISOString());
+    assert.equal(state.resources[1].lastReadAt,null);
+    assert.equal(state.resources[0].latest!.result.coverage[0].status,'OUTSIDE_RELEASE_WINDOW');
+  }finally{store.close();}
+});
+
+test('manual Council sign-in in a separate tab reopens only the stale gate after idle, never resubmitting credentials',async()=>{
+  const browser=await launch(),store=new Store(':memory:'),monitor=new Monitor(store,'.local/test-unused');
+  const council=monitor.sessions.get('council')!;
+  for(const s of monitor.sessions.values())if(s!==council)s.mode='PAUSED';
+  try{
+    const context=await browser.newContext();council.context=context;council.saveSession=async()=>{};
+    let signedIn=false,visits=0,posts=0;
+    await context.route('**/*',route=>{
+      if(route.request().method()!=='GET')posts++;
+      const entry=route.request().url()===resources[1].url;
+      if(entry)visits++;
+      return route.fulfill({contentType:'text/html',body:signedIn?'<a href="/logout">Log out</a>':entry?'<h1>Before you begin</h1>':'<input type="password">'});
+    });
+    const gate=await context.newPage();await gate.goto(resources[1].url);council.pages.set(resources[1].id,gate);
+    await monitor.tick();
+    const login=await context.newPage();council.manualPage=login;await login.goto(loginUrls.council);
+    signedIn=true;await login.reload();await council.check();
+    assert.equal(visits,1,'manual status checks never navigate');
+    council.lastManualActivityAt=Date.now()-61000;await monitor.tick();
+    assert.equal(visits,2);assert.equal(posts,0);assert.equal(council.status,'AUTHENTICATED');
+    assert.equal(store.incidents.list(true).length,0);assert.equal(login.isClosed(),false);
+  }finally{store.close();await browser.close();}
+});

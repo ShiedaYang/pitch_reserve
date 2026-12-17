@@ -12,11 +12,8 @@ export async function scanCouncil(page: Page, policy: Policy, session: ProviderS
   page = await councilUserPage(session) || page;
   await page.locator('body').waitFor(); session.assertAutomatic();
   const auth=await authSignals(page,'council');
-  const gate = await page.getByRole('heading', { name: 'Before you begin', exact: true }).count();
-  const login = auth.password || (!!gate && !auth.authenticated);
-  if (login) session.status = 'LOGIN_REQUIRED';
-  else if(auth.authenticated)session.status='AUTHENTICATED';
-  if(login)return {status:'LOGIN_REQUIRED',observations:[],coverage:targetDates(policy).map(date=>({date,status:'UNKNOWN',note:'官网会话失效，尚未读取日历'})),summary:'官网要求重新登录，尚未读取日历。'};
+  session.status=auth.loginRequired?'LOGIN_REQUIRED':auth.authenticated?'AUTHENTICATED':'UNKNOWN';
+  if(auth.loginRequired)return {status:'LOGIN_REQUIRED',observations:[],coverage:targetDates(policy).map(date=>({date,status:'UNKNOWN',note:'官网会话失效，尚未读取日历'})),summary:'官网要求重新登录，尚未读取日历。'};
   let form = page.frames().find(frame => frame !== page.mainFrame());
   if(defaults&&form&&!await form.getByRole('heading',{name:'Booking a pitch',exact:true}).count()){
     const prepared=await prepareCouncil(page,defaults,session,'AUTOMATION');session.assertAutomatic();

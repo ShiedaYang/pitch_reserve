@@ -17,6 +17,10 @@ import {PlayFootballResponses,WebsiteResponseError} from './playfootball-respons
 export class Interrupted extends Error {}
 export interface WebActionClock { now():number; sleep(ms:number):Promise<void>; }
 const webActionClock:WebActionClock={now:()=>performance.now(),sleep:ms=>new Promise(resolve=>setTimeout(resolve,ms))};
+// Manual navigation can append a query or fragment to an official calendar.
+// Still require the same scheme, host and pitch path.
+const venuePath=(page:Page)=>page.url().split(/[?#]/,1)[0].replace(/\/$/,'');
+const isPlayFootballVenue=(page:Page)=>resources.some(r=>r.provider==='playfootball'&&r.url===venuePath(page));
 let browserLaunch:Promise<unknown>|undefined;
 export async function queueBrowserLaunch<T>(launch:()=>Promise<T>):Promise<T>{
   const job=(browserLaunch??Promise.resolve()).catch(()=>{}).then(launch);browserLaunch=job;
@@ -36,16 +40,19 @@ export class ProviderSession {
   reportedResponse?:WebsiteResponseError;
   readonly retainedCalendars=new WeakSet<Page>();
   memoryRestUntil=0;
-  get scanNotBefore(){return Math.max(this.memoryRestUntil,this.loginRetryAt,this.id==='playfootball'?Math.max(this.cooldownUntil,this.responses?.issue?.retryAt??0):0);}
+  dnsFailures=0;
+  dnsRetryAt=0;
+  get scanNotBefore(){return Math.max(this.memoryRestUntil,this.loginRetryAt,this.dnsRetryAt,this.id==='playfootball'?Math.max(this.cooldownUntil,this.responses?.issue?.retryAt??0):0);}
   get unreportedResponse(){const issue=this.responses?.issue;return issue&&issue!==this.reportedResponse&&(issue.kind==='HUMAN_VERIFICATION'||issue.retryAt!>Date.now())?issue:undefined;}
   nativeVerification:NativeVerification;
   responses?:PlayFootballResponses;
   private verifiedPage?:Page;
+  private councilGateToRefresh?:Page;
   private nextWebActionAt=0;
   private readonly actionClock:WebActionClock;
   private reclaimMode?:{mode:Mode;revision:number};
   get recoveryMode(){return this.reclaimMode?.revision===this.modeRevision?this.reclaimMode.mode:this.mode;}
-  attention?:{kind:'TIMEOUT'|'HUMAN_VERIFICATION';message:string;at:string};
+  attention?:{kind:'TIMEOUT'|'HUMAN_VERIFICATION'|'LOGIN_REQUIRED';message:string;at:string};
   get mode(){return this.#mode;}
   set mode(value:Mode){this.modeRevision++;if(value==='MANUAL_CONTROL'&&this.#mode!==value){this.lastManualActivityAt=Date.now();this.nextIdleCheckAt=0;}this.#mode=value;}
   recordManualActivity(now=Date.now()){if(this.mode==='MANUAL_CONTROL'){this.lastManualActivityAt=now;this.nextIdleCheckAt=0;}}
@@ -59,11 +66,12 @@ export class ProviderSession {
         const context=await this.getContext();if(this.mode!=='MANUAL_CONTROL')throw new Interrupted();
         const resource=resources.find(row=>row.provider===this.id)!;const page=await context.newPage();this.manualPage=page;this.pages.set(resource.id,page);this.nativeVerification.clear();
         await this.webAction(()=>page.goto(resource.url,{waitUntil:'domcontentloaded'}),()=>{if(this.mode!=='MANUAL_CONTROL'||this.lastManualActivityAt!==activity)throw new Interrupted();});
-        await page.locator('.bookings-calendar,.booking-slot').first().waitFor({state:'visible',timeout:12000}).catch(()=>{});
+        await page.locator('.bookings-calendar-picker,.bookings-calendar,.booking-slot').first().waitFor({state:'visible',timeout:12000}).catch(()=>{});
       });}catch{return false;}
     }
-    const wasChallenge=this.needsHumanVerification;
+    const wasChallenge=this.needsHumanVerification||this.attention?.kind==='HUMAN_VERIFICATION';
     try{await this.check();}catch{return false;}
+    if(this.attention?.kind==='LOGIN_REQUIRED'&&this.status!=='AUTHENTICATED')return false;
     if(this.mode!=='MANUAL_CONTROL'||this.lastManualActivityAt!==activity||this.needsHumanVerification||this.attention&&this.status==='UNKNOWN'||this.status==='LOGIN_REQUIRED'&&!(this.hasCredentials&&this.automaticLoginAllowed))return false;
     if(wasChallenge&&this.id==='playfootball'&&this.manualPage){this.verifiedPage=this.manualPage;await this.saveSession();}
     this.attention=undefined;this.mode='AUTOMATION';this.nextScanAt=this.scanNotBefore;return true;
@@ -217,14 +225,26 @@ export class ProviderSession {
   }
   async page(resource: Resource): Promise<Page> {
     this.assertAutomatic();
-    if(this.verifiedPage&&!this.verifiedPage.isClosed()&&this.verifiedPage.url()===resource.url){const page=this.verifiedPage;this.verifiedPage=undefined;this.retainedCalendars.delete(page);this.pages.set(resource.id,page);return page;}
+    if(this.verifiedPage&&!this.verifiedPage.isClosed()&&venuePath(this.verifiedPage)===resource.url){const page=this.verifiedPage;this.verifiedPage=undefined;this.retainedCalendars.delete(page);this.pages.set(resource.id,page);return page;}
     if (resource.provider === 'council') {
       const current = await councilUserPage(this); this.assertAutomatic();
+      const gate=this.councilGateToRefresh;this.councilGateToRefresh=undefined;
+      if(current&&current===gate){
+        // A separate sign-in tab confirmed the session. Refresh the anonymous
+        // entry once, only after handoff, never a password form or booking wizard.
+        const auth=await authSignals(current,'council');
+        if(auth.loginRequired&&!auth.challenge&&!auth.password){
+          this.assertAutomatic();this.manualPage=current;
+          await this.webAction(()=>current.goto(resource.url,{waitUntil:'domcontentloaded'}));
+          this.assertAutomatic();
+          if((await authSignals(current,'council')).loginRequired)this.automaticLoginAllowed=false;
+        }
+      }
       if (current) return current;
     }
     const context = await this.getContext(); this.assertAutomatic();
     let page = this.pages.get(resource.id);
-    if(resource.provider==='playfootball'&&page&&!page.isClosed()&&page.url()===resource.url){
+    if(resource.provider==='playfootball'&&page&&!page.isClosed()&&venuePath(page)===resource.url){
       if(await page.locator('.bookings-calendar-picker:visible').count()>0){this.assertAutomatic();this.responses?.check();this.retainedCalendars.add(page);return page;}
       if((await authSignals(page,this.id)).challenge)return page;
     }
@@ -273,10 +293,10 @@ export class ProviderSession {
       const page=await context.newPage();assertControl();this.pages.set(resource.id,page);this.manualPage=page;
       try{await this.webAction(()=>page.goto(resource.url,{waitUntil:'domcontentloaded'}),assertControl);}catch{assertControl();this.mode=previousMode==='PAUSED'?'PAUSED':'MANUAL_CONTROL';this.attention={kind:'TIMEOUT',message:'浏览器已重新打开，但官网加载未完成，请手动接管。',at:new Date().toISOString()};this.recordManualActivity();return;}
       assertControl();await page.bringToFront();const signals=await authSignals(page,this.id);assertControl();
-      this.status=signals.password?'LOGIN_REQUIRED':signals.authenticated?'AUTHENTICATED':'UNKNOWN';this.needsHumanVerification=signals.challenge;
+      this.status=signals.loginRequired?'LOGIN_REQUIRED':signals.authenticated?'AUTHENTICATED':'UNKNOWN';this.needsHumanVerification=signals.challenge;
       this.mode=previousMode;
       if(signals.challenge){this.attention={kind:'HUMAN_VERIFICATION',message:'暂无信息：官网出现人机验证，请手动接管完成验证；验证期间停止自动刷新。',at:new Date().toISOString()};if(previousMode!=='PAUSED')this.mode='MANUAL_CONTROL';}
-      else if(signals.password&&!(this.hasCredentials&&this.automaticLoginAllowed)&&previousMode!=='PAUSED')this.mode='MANUAL_CONTROL';
+      else if(signals.loginRequired&&!(this.hasCredentials&&this.automaticLoginAllowed)&&previousMode!=='PAUSED')this.mode='MANUAL_CONTROL';
       this.recordManualActivity();this.nextScanAt=0;
     });this.job=job;
     try{await job;}catch(error){if(error instanceof Interrupted)throw error;if(this.modeRevision===revision){this.mode=previousMode==='PAUSED'?'PAUSED':'MANUAL_CONTROL';this.recordManualActivity();}throw new Error('浏览器重启失败，请稍后重试或手动接管；已保存账号未清除。');}
@@ -309,7 +329,7 @@ export class ProviderSession {
   async challengePage(){
     for(const page of this.context?.pages()??[]){if(!page.isClosed()&&(await authSignals(page,this.id)).challenge)return page;}
   }
-  async requireManual(kind:'TIMEOUT'|'HUMAN_VERIFICATION',message:string,page?:Page){
+  async requireManual(kind:'TIMEOUT'|'HUMAN_VERIFICATION'|'LOGIN_REQUIRED',message:string,page?:Page){
     this.mode='MANUAL_CONTROL';this.attention={kind,message,at:new Date().toISOString()};this.needsHumanVerification=kind==='HUMAN_VERIFICATION';
     if(page&&!page.isClosed()){this.manualPage=page;await page.bringToFront().catch(()=>{});}this.recordManualActivity();
   }
@@ -329,14 +349,38 @@ export class ProviderSession {
   async check(): Promise<SessionStatus> {
     if(this.nativeVerification.active)return this.status;
     return this.exclusive(async () => {
-      const page = this.id==='council'?(await councilUserPage(this)??this.manualPage):(this.manualPage??[...this.pages.values()].find(page=>!page.isClosed()));
+      const manual=this.manualPage&&!this.manualPage.isClosed()?this.manualPage:undefined;
+      let page = this.id==='council'?(await councilUserPage(this)??manual):(manual??[...this.pages.values()].find(page=>!page.isClosed()));
+      const verifying=this.id==='playfootball'&&(this.needsHumanVerification||this.attention?.kind==='HUMAN_VERIFICATION');
+      if(verifying&&!manual){
+        // Only a fresh calendar for the challenged venue can replace a closed tab.
+        const previous=this.manualPage&&venuePath(this.manualPage);
+        page=this.context?.pages().find(p=>!p.isClosed()&&venuePath(p)===previous&&isPlayFootballVenue(p));
+        if(page)this.manualPage=page;
+      }
       if (!page || page.isClosed()) return this.status;
       // Read the user-owned page without navigating, refreshing, or collecting input values.
-      const wasChallenge=this.needsHumanVerification,signals=await authSignals(page,this.id);
+      let signals=await authSignals(page,this.id);
+      if(this.id==='council'&&this.attention?.kind==='LOGIN_REQUIRED'&&manual&&manual!==page&&
+          signals.loginRequired&&!signals.password&&!signals.challenge){
+        const account=await authSignals(manual,'council');
+        if(account.authenticated){
+          this.councilGateToRefresh=page;
+          signals=account;
+        }
+      }
       this.needsHumanVerification=signals.challenge||this.responses?.issue?.kind==='HUMAN_VERIFICATION';
-      const readable=!this.needsHumanVerification&&await page.locator('#booking_day_selector:visible,#time_selector:visible,.bookings-calendar:visible,.bookings-calendar-date:visible,.booking-slot:visible,[data-date]:visible,.booking-calendar:visible').count()>0;
-      if(wasChallenge&&readable)this.lastHumanVerifiedAt=Date.now();
-      this.status = signals.password ? 'LOGIN_REQUIRED' : signals.authenticated ? 'AUTHENTICATED' : readable?'ANONYMOUS_READABLE':'UNKNOWN';
+      const readable=!this.needsHumanVerification&&await page.locator(this.id==='playfootball'
+        ? '.bookings-calendar-picker:visible,.bookings-calendar:visible,.bookings-calendar-date:visible,.booking-slot:visible'
+        : '#booking_day_selector:visible,#time_selector:visible,[data-date]:visible,.booking-calendar:visible').count()>0;
+      if(verifying){
+        if(!readable||signals.loginRequired||!isPlayFootballVenue(page)){
+          this.needsHumanVerification=true;
+          return this.status='UNKNOWN';
+        }
+        this.lastHumanVerifiedAt=Date.now();
+      }
+      this.status = signals.loginRequired ? 'LOGIN_REQUIRED' : signals.authenticated ? 'AUTHENTICATED' : readable?'ANONYMOUS_READABLE':'UNKNOWN';
       if (this.status === 'AUTHENTICATED') {this.automaticLoginAllowed=this.hasCredentials;this.loginRetryAt=0;this.loginFailures=0;}
       if(this.status==='AUTHENTICATED'||this.status==='ANONYMOUS_READABLE')await this.saveSession();
       return this.status;

@@ -42,7 +42,12 @@ export async function authSignals(page:Page,provider:ProviderId) {
     },councilBooking).catch(()=>null);
     if(signals) {authenticated ||= signals.authenticated; password ||= signals.password; challenge ||= signals.challenge;}
   }
-  return {authenticated:authenticated && !password && !challenge,password,challenge};
+  // The anonymous Council entry page has a heading and no password field.
+  // Scans, idle checks and browser restarts must all recognise the same gate.
+  const signedIn=authenticated && !password && !challenge;
+  const loginRequired=password || (provider==='council' && !signedIn &&
+    await page.getByRole('heading',{name:'Before you begin',exact:true}).count()>0);
+  return {authenticated:signedIn,password,challenge,loginRequired};
 }
 
 // Only login forms on the fixed provider hosts are eligible. No registration,

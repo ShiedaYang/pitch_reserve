@@ -33,7 +33,9 @@ export async function scanGgcb(page:Page,resource:Resource,policy:Policy,session
       check();
       try {
         if(attempt) {await page.waitForTimeout(1000);check();}
-        await navigateGgcbMonth(page,month,check,Math.min(30000,(options.calendarTimeout||20000)*(attempt+1)),attempt>0);ready=true;break;
+        await navigateGgcbMonth(page,month,check,Math.min(30000,(options.calendarTimeout||20000)*(attempt+1)),attempt>0);
+        if(attempt)options.onIssue?.(`GGCB：${month} 重试后月份已加载`,{stage:'MONTH_RECOVERY',code:'MONTH_RECOVERED',details:{attempt:attempt+1,dateFrom:month+'-01'}});
+        ready=true;break;
       }catch(error) {check();lastFailure=report(error,'MONTH_LOAD',month,attempt+1,attempt===0&&!blocked(error));if(blocked(error)){stopped=true;break;}}
     }
     if(!ready) {failures++;for(const date of openDates.filter(date=>date.startsWith(month)))coverage.set(date,{date,status:'ERROR',note:`月份请求未完成；${lastFailure}；未使用旧月份结果`});if(stopped)break;continue;}
