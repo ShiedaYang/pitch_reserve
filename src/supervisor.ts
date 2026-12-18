@@ -14,6 +14,7 @@ interface Options {
  entry:string;cwd:string;env?:NodeJS.ProcessEnv;intervalMs?:number;healthTimeoutMs?:number;unresponsiveMs?:number;
  startupTimeoutMs?:number;restartDelayMs?:number;stopTimeoutMs?:number;sampleEveryMs?:number;
  sample?:()=>Promise<MemorySample|undefined>;onEvent?:(event:RuntimeEvent)=>void;
+ onReady?:()=>void;
 }
 function health(endpoint:Endpoint,pid:number,timeout:number):Promise<unknown[]>{
  return new Promise((resolve,reject)=>{
@@ -62,7 +63,11 @@ export async function supervise(options:Options):Promise<number>{
   let recovery='';let requestedStop=false;
   while(!stopping&&!ended&&!requestedStop){
    if(wake.signal.aborted)wake=new AbortController();
-   if(endpoint)try{checkpoint=await health(endpoint,runtime.pid!,options.healthTimeoutMs??5000);ready=true;lastHealthy=performance.now();saveCheckpoint();notifyWatchdog(env);}catch{}
+   if(endpoint)try{
+    checkpoint=await health(endpoint,runtime.pid!,options.healthTimeoutMs??5000);
+    if(!ready&&!stopping&&!ended)options.onReady?.();
+    ready=true;lastHealthy=performance.now();saveCheckpoint();notifyWatchdog(env);
+   }catch{}
    if(stopping||ended||requestedStop)break;
    const now=performance.now();
    if(fatal||guard.stalled(now)){recovery='BROWSER_RECYCLE_STALLED';break;}

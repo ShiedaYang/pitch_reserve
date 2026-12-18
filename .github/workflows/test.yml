@@ -1,20 +1,26 @@
 name: Windows and Linux
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     env:
       PITCH_BROWSER_CHANNEL: chromium
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          node-version: 24
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.24.0'
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts
+      - run: npm audit --audit-level=low
       - run: npx playwright install --with-deps chromium
       - name: Allow the installed Chromium to use its sandbox on Ubuntu
         if: runner.os == 'Linux'
@@ -36,3 +42,49 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: npm run test:e2e
+      - name: Build portable Windows ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./windows/build.ps1
+      - name: Test the packaged launcher in Edge
+        if: runner.os == 'Windows'
+        run: node --test windows/test-launcher.mjs
+      - name: Keep the tested Windows release candidate
+        if: runner.os == 'Windows' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-package
+          path: |
+            dist/PitchReserve-${{ github.ref_name }}-win-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'ShiedaYang/pitch_reserve'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: windows-package
+      - name: Publish only the ZIP verified by the test job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          zip="PitchReserve-$GITHUB_REF_NAME-win-x64.zip"
+          echo 'Verify tag target'
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          echo 'Verify archive digest and exact filename'
+          sha256sum "$zip" | cmp - SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" "$zip" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Pitch Reserve $GITHUB_REF_NAME · Windows x64" \
+            --notes '下载 Windows x64 ZIP 和 SHA256SUMS.txt，核对 SHA-256 后完整解压到空目录，双击 PitchReserve.exe。需要 Microsoft Edge 和 .NET Framework 4.8。已内置 Node.js，启动器未签名。
+
+          控制台仅限本机访问，自动锁位关闭。关闭网页后监测继续运行。再次双击可打开控制台，右键托盘图标可打开日志或停止服务。用户数据保存在 %LOCALAPPDATA%\PitchReserve。'
