@@ -55,7 +55,21 @@ try {
  await page.locator('#desktop-check').click();await page.waitForFunction(()=>document.querySelector('#desktop-result')?.textContent?.includes('可连接'));assert.match(await page.locator('#desktop-open').getAttribute('href')||'',/^\/desktop\/vnc.html/);
  mkdirSync('.impeccable/review',{recursive:true});await capture('.impeccable/review/remote-desktop-desktop.png');await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);await capture('.impeccable/review/remote-desktop-mobile.png');await page.setViewportSize({width:1440,height:900});
  await page.getByRole('tab',{name:'运行记录'}).click();await page.locator('#events > li').nth(2).waitFor();assert.equal(await page.locator('#events > li').count(),3);await page.locator('#events details').first().evaluate(el=>(el as HTMLDetailsElement).open=true);await capture('.impeccable/review/activity-desktop.png');await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);await capture('.impeccable/review/activity-mobile.png');await page.setViewportSize({width:1440,height:900});
- await page.locator('#event-level').selectOption('ERROR');await page.waitForFunction(()=>document.querySelectorAll('#events > li').length===1);assert.match(await page.locator('#events').innerText(),/处理建议/);await page.locator('#event-level').selectOption('');await page.waitForFunction(()=>document.querySelectorAll('#events > li').length===3);await page.locator('#event-older').click();await page.waitForFunction(()=>document.querySelector('#event-page-label')?.textContent?.includes('更早'));assert.equal(await page.locator('#event-older').isDisabled(),true);await page.locator('#event-latest').click();await page.waitForFunction(()=>document.querySelectorAll('#events > li').length===3);
+ await page.locator('#event-level').selectOption('ERROR');await page.waitForFunction(()=>document.querySelectorAll('#events > li').length===1);assert.match(await page.locator('#events').innerText(),/处理建议/);await page.locator('#event-level').selectOption('');await page.waitForFunction(()=>document.querySelectorAll('#events > li').length===3);
+ // Hold a real background refresh across the click, then let its stale response finish.
+ let releaseActivity!:()=>void;
+ const holdActivity=new Promise<void>(resolve=>{releaseActivity=resolve;});
+ const refreshStarted=page.waitForRequest(request=>new URL(request.url()).pathname==='/api/events');
+ await page.route(`${base}/api/events?limit=50`,async route=>{
+  await holdActivity;
+  await route.fulfill({json:{items:activityFixtures,nextCursor:98,retained:5000,fileError:null}});
+ },{times:1});
+ try{
+  await refreshStarted;
+  assert.equal(await page.locator('#event-older').isEnabled(),true);
+  await page.locator('#event-older').click();
+ }finally{releaseActivity();}
+ await page.waitForFunction(()=>document.querySelector('#event-page-label')?.textContent?.includes('更早'));assert.equal(await page.locator('#event-older').isDisabled(),true);await page.locator('#event-latest').click();await page.waitForFunction(()=>document.querySelectorAll('#events > li').length===3);
  activityFail=true;await page.locator('#event-provider').selectOption('feishu');await page.waitForFunction(()=>!document.querySelector<HTMLElement>('#event-error')?.hidden);assert.match(await page.locator('#event-error').innerText(),/读取失败/);activityFail=false;await page.locator('#event-provider').selectOption('');await page.waitForFunction(()=>document.querySelector<HTMLElement>('#event-error')?.hidden===true);
  await page.getByRole('tab',{name:'账号与接管'}).click();
  assert.match(await page.locator('[data-provider-card=council] .session-status').innerText(),/无操作1分钟/);

@@ -40,6 +40,7 @@ test('console E2E: real HTTP/SQLite, calendar links, saved preferences, encrypte
   await start();const page=await browser.newPage();const errors:string[]=[];page.on('pageerror',error=>errors.push(error.message));
   await page.context().route('https://**',route=>route.fulfill({contentType:'text/html',body:'<title>Venue fixture</title>'}));
   await page.goto(base);await page.locator('.slot-link').first().waitFor();
+  assert.equal(await page.locator('#resources .resource').filter({hasText:/上次读到日历\s*\d/}).count(),4);
   assert.equal(await page.locator('.slot-link').count(),4);assert.equal(await page.locator('.slot-price').first().innerText(),'£90.00');
   const link=page.locator('.slot-link').first();const href=await link.getAttribute('href');const opened=page.context().waitForEvent('page');await link.click();const official=await opened;await official.waitForLoadState();assert.equal(official.url(),href);await official.close();
   await page.getByRole('tab',{name:'运行记录',exact:true}).click();

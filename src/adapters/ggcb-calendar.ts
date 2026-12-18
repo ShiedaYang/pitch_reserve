@@ -21,13 +21,17 @@ function ggcbDayRequest(request:Request){
   return {date};
 }
 export function isGgcbDayResponse(response:Response,date:string){return ggcbDayRequest(response.request())?.date===date;}
+const monthNames=['january','february','march','april','may','june','july','august','september','october','november','december'];
 export async function waitGgcbCalendar(page:Page,timeout=15000) {
-  const handle=await page.waitForFunction(()=>{
+  // Hidden desktop tabs may stop receiving animation frames. Poll the rendered
+  // state, including the month of the cells, without issuing extra HTTP requests.
+  const handle=await page.waitForFunction(names=>{
     const form=document.querySelector('#wc-bookings-booking-form');if(!form)return false;
     if(form.querySelector('.wc-bookings-availability-error'))return 'FAILED';
-    if(!form.querySelector('td[class*="date-year-"]'))return false;
+    const title=form.querySelector('.ui-datepicker-title')?.textContent?.trim().toLowerCase().match(/^([a-z]+)\s+(\d{4})$/);
+    if(!title||!form.querySelector(`td.date-year-${title[2]}.date-month-${names.indexOf(title[1])}[class*="date-date-"]`))return false;
     return !Array.from(form.querySelectorAll('.wc-bookings-date-picker .blockOverlay')).some(el=>el.getBoundingClientRect().height>0 && getComputedStyle(el).display!=='none');
-  },undefined,{timeout});
+  },monthNames,{timeout,polling:100});
   let state:unknown;try{state=await handle.jsonValue();}finally{await handle.dispose();}
   if(state==='FAILED')throw new GgcbCalendarError('MONTH_UNAVAILABLE','官网明确报告月份可用性查询失败','有限重载一次；持续失败时停止该月份查询，不读取旧日历');
 }
@@ -66,7 +70,7 @@ export async function loadGgcbDay(page:Page,date:string,click:()=>Promise<unknow
     clickDone=true;if(!settled)hardTimer=setTimeout(expire,responseTimeout*2);arm();
     const response=await completed;assertControl();if(response instanceof GgcbCalendarError)throw response;
     stage='PICKER';
-    await page.waitForFunction(()=>!Array.from(document.querySelectorAll('#wc-bookings-booking-form .block-picker')).some(el=>Array.from(el.closest('div')?.querySelectorAll('.blockOverlay')||[]).some(overlay=>overlay.getBoundingClientRect().height>0 && getComputedStyle(overlay).display!=='none')),undefined,{timeout:calendarTimeout}).then(handle=>handle.dispose());
+    await page.waitForFunction(()=>!Array.from(document.querySelectorAll('#wc-bookings-booking-form .block-picker')).some(el=>Array.from(el.closest('div')?.querySelectorAll('.blockOverlay')||[]).some(overlay=>overlay.getBoundingClientRect().height>0 && getComputedStyle(overlay).display!=='none')),undefined,{timeout:calendarTimeout,polling:100}).then(handle=>handle.dispose());
     assertControl();
     const selected=await page.locator('#wc-bookings-booking-form').evaluate(form=>['year','month','day'].map(part=>(form.querySelector<HTMLInputElement>(`[name="wc_bookings_field_start_date_${part}"]`)?.value||'')).map((value,index)=>index?String(Number(value)).padStart(2,'0'):value).join('-'));
     if(selected!==date)throw new GgcbCalendarError('DAY_DATE_MISMATCH','响应完成后页面所选日期发生变化，未读取该时段列表','恢复后重试同一日期，避免采用其他日期的库存');
@@ -79,7 +83,7 @@ export async function loadGgcbDay(page:Page,date:string,click:()=>Promise<unknow
 export async function ggcbMonth(page:Page) {
   const title=(await page.locator('#wc-bookings-booking-form .ui-datepicker-title').innerText()).replace(/\s+/g,' ').trim();
   const match=title.match(/^([a-z]+)\s+(\d{4})$/i);
-  const month=['january','february','march','april','may','june','july','august','september','october','november','december'].indexOf(match?.[1].toLowerCase()||'');
+  const month=monthNames.indexOf(match?.[1].toLowerCase()||'');
   if(!match || month<0)throw new Error('GGCB日历月份标题未识别');
   return `${match[2]}-${String(month+1).padStart(2,'0')}`;
 }
@@ -108,7 +112,7 @@ export async function navigateGgcbMonth(page:Page,target:string,assertControl:()
     if(!await next.count() || await next.getAttribute('aria-disabled')==='true')throw new Error('GGCB月份导航已到边界');
     const previous=(await page.locator('#wc-bookings-booking-form .ui-datepicker-title').innerText()).replace(/\s+/g,' ').trim();
     assertControl();await next.click();
-    const changed = page.waitForFunction(previous=>document.querySelector('#wc-bookings-booking-form .ui-datepicker-title')?.textContent?.replace(/\s+/g,' ').trim()!==previous,previous,{timeout}).then(handle => handle.dispose());
+    const changed = page.waitForFunction(previous=>document.querySelector('#wc-bookings-booking-form .ui-datepicker-title')?.textContent?.replace(/\s+/g,' ').trim()!==previous,previous,{timeout,polling:100}).then(handle => handle.dispose());
     await Promise.race([changed, failed]);
     await ready();
     if(await ggcbMonth(page)===month)throw new Error('GGCB月份未切换');
@@ -122,7 +126,7 @@ export async function navigateGgcbMonth(page:Page,target:string,assertControl:()
         if(!form)return '预订表单未出现';
         if(!form.querySelector('td[class*="date-year-"]'))return '日期单元格未出现';
         if(Array.from(form.querySelectorAll('.wc-bookings-date-picker .blockOverlay')).some(el=>el.getBoundingClientRect().height>0&&getComputedStyle(el).display!=='none'))return '月份加载遮罩未消失';
-        return '月份标题未按预期更新';
+        return '月份标题或对应日期格未按预期更新';
       }).catch(()=>'页面无法读取');
       throw new GgcbCalendarError('TIMEOUT',`月份加载超时：${state}${lastStatus?`（最近月份响应 HTTP ${lastStatus}）`:''}`,'检查月份后台请求及日历初始化；程序重载后延长一次等待，持续失败时查看远程页面',lastStatus);
     }

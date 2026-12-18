@@ -21,8 +21,20 @@ export class FeishuIntegration {
       notification_id TEXT NOT NULL,target_key TEXT NOT NULL,target_name TEXT NOT NULL,status TEXT NOT NULL,
       content TEXT NOT NULL,uuid TEXT NOT NULL,uncertain_since TEXT,receipt_id TEXT,sent_at TEXT,last_error TEXT,
       PRIMARY KEY(notification_id,target_key));
-      CREATE TABLE IF NOT EXISTS feishu_admin_notifications(id TEXT PRIMARY KEY,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at TEXT NOT NULL,last_error TEXT);
+      CREATE TABLE IF NOT EXISTS feishu_admin_notifications(id TEXT PRIMARY KEY,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at TEXT NOT NULL,last_error TEXT,reminder INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS feishu_resends(id TEXT PRIMARY KEY,notification_id TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,last_error TEXT);`);
+    // Older SENT rows still have the original enqueue time. Use the actual
+    // receipt so an upgrade cannot immediately duplicate a recent delivery.
+    if(!store.db.prepare("SELECT 1 FROM pragma_table_info('feishu_admin_notifications') WHERE name='reminder'").get()){
+      store.db.exec('BEGIN IMMEDIATE');
+      try{
+        store.db.exec('ALTER TABLE feishu_admin_notifications ADD COLUMN reminder INTEGER NOT NULL DEFAULT 0');
+        store.db.prepare(`UPDATE feishu_admin_notifications SET next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ',
+          coalesce((SELECT max(d.sent_at) FROM feishu_deliveries d WHERE d.notification_id=feishu_admin_notifications.id AND d.status='SENT'),?), '+1 day')
+          WHERE status='SENT'`).run(this.clock().toISOString());
+        store.db.exec('COMMIT');
+      }catch(error){store.db.exec('ROLLBACK');throw error;}
+    }
   }
   async restore(){try{this.#settings=await this.repository.load();if(this.#settings)this.#client=this.clientFactory(this.#settings);}catch{this.#error='飞书配置无法恢复，请重新保存配置';}}
   private knownRecipientError(){
@@ -137,14 +149,33 @@ export class FeishuIntegration {
     const settings=this.#settings!,client=this.#client!,generation=this.#generation;
     const allowed=()=>!this.#stopping&&!this.#saving&&generation===this.#generation&&!!this.#settings?.adminEnabled;
     for(const incident of this.store.incidents.list(true))this.store.db.prepare("INSERT OR IGNORE INTO feishu_admin_notifications(id,status,next_attempt_at) VALUES(?,'PENDING',?)").run(incident.id,this.clock().toISOString());
-    const jobs=this.store.db.prepare(`SELECT n.id,n.attempts,i.provider,i.kind,i.message,i.opened_at FROM feishu_admin_notifications n JOIN monitor_incidents i ON i.id=n.id WHERE i.resolved_at IS NULL AND n.status IN ('PENDING','FAILED') AND n.next_attempt_at<=? ORDER BY i.opened_at LIMIT 3`).all(this.clock().toISOString()) as Array<{id:string;attempts:number;provider:string;kind:string;message:string;opened_at:string}>;
+    const db=this.store.db,now=this.clock().toISOString();
+    // Advance just once, even after several days offline. The round and its
+    // recipient UUIDs survive restarts and failed attempts.
+    db.prepare(`UPDATE feishu_admin_notifications SET reminder=reminder+1,status='PENDING',attempts=0
+      WHERE id IN (SELECT id FROM monitor_incidents WHERE resolved_at IS NULL)
+      AND status='SENT' AND next_attempt_at<=?`).run(now);
+    const jobs=db.prepare(`SELECT n.id,n.attempts,n.reminder,i.provider,i.kind,i.message,i.opened_at FROM feishu_admin_notifications n JOIN monitor_incidents i ON i.id=n.id WHERE i.resolved_at IS NULL AND n.status IN ('PENDING','FAILED') AND n.next_attempt_at<=? ORDER BY n.next_attempt_at LIMIT 3`).all(now) as Array<{id:string;attempts:number;reminder:number;provider:string;kind:string;message:string;opened_at:string}>;
     for(const row of jobs){if(!allowed())return;
       const names:Record<string,string>={ggcb:'GGCB',council:'Tower Hamlets',playfootball:'PlayFootball',feishu:'飞书发送',system:'控制台运行保护'};
       const lines=[`网站 / 模块：${names[row.provider]??row.provider}`,`发现时间：${new Date(row.opened_at).toLocaleString('zh-CN',{timeZone:'Europe/London',hour12:false})}（伦敦时间）`,`问题：${row.message}`,'请管理员打开控制台检查运行记录；如遇人机验证，请人工完成验证。'];
-      const post={zh_cn:{title:'场地监测需要管理员处理',content:lines.map(text=>[{tag:'text',text}])}};
-      try{const recipients=settings.adminRecipients?.filter(recipient=>recipient.enabled)??[];if(!recipients.length)throw new FeishuError('尚未配置启用的管理员收件人');for(const recipient of recipients)await this.sendOne({id:row.id},recipient,settings,client,allowed,post);
-        if(!allowed())return;this.store.db.prepare("UPDATE feishu_admin_notifications SET status='SENT',last_error=NULL WHERE id=?").run(row.id);this.#adminError=null;
-        this.store.event('飞书管理员通知已确认送达',{provider:'feishu',stage:'ADMIN_DELIVERY',code:'ADMIN_DELIVERED',runId:`incident-${row.id}`,details:{sent:recipients.length}});
+      const post={zh_cn:{title:row.reminder?'场地监测故障仍未恢复':'场地监测需要管理员处理',content:lines.map(text=>[{tag:'text',text}])}};
+      const deliveryId=row.reminder?`admin-${row.id}-${row.reminder}`:row.id;
+      const active=()=>allowed()&&!!db.prepare('SELECT 1 FROM monitor_incidents WHERE id=? AND resolved_at IS NULL').get(row.id);
+      try{
+        const recipients=settings.adminRecipients?.filter(recipient=>recipient.enabled)??[];
+        if(!recipients.length)throw new FeishuError('尚未配置启用的管理员收件人');
+        let failure:unknown;
+        for(const recipient of recipients){
+          if(!active())break;
+          try{await this.sendOne({id:deliveryId},recipient,settings,client,active,post);}
+          catch(error){if(!failure||error instanceof UncertainDelivery)failure=error;}
+        }
+        if(!active())continue;
+        if(failure)throw failure;
+        const next=new Date(this.clock().getTime()+86400000).toISOString();
+        db.prepare("UPDATE feishu_admin_notifications SET status='SENT',last_error=NULL,next_attempt_at=? WHERE id=?").run(next,row.id);this.#adminError=null;
+        this.store.event(row.reminder?'飞书管理员持续故障提醒已确认送达':'飞书管理员通知已确认送达',{provider:'feishu',stage:'ADMIN_DELIVERY',code:'ADMIN_DELIVERED',runId:`incident-${row.id}`,details:{sent:recipients.length,action:row.reminder?'REMINDER':'INITIAL',nextRetryAt:next}});
       }catch(error){const message=error instanceof FeishuError||error instanceof UncertainDelivery?error.message:'管理员通知发送未确认';this.#adminError=message;
         this.store.db.prepare('UPDATE feishu_admin_notifications SET status=?,attempts=attempts+1,next_attempt_at=?,last_error=? WHERE id=?').run(error instanceof UncertainDelivery?'REVIEW_REQUIRED':'FAILED',new Date(this.clock().getTime()+Math.min(3600000,60000*2**Math.min(row.attempts,6))).toISOString(),message,row.id);
         this.store.event('飞书管理员通知尚未确认送达',{level:'ERROR',provider:'feishu',stage:'ADMIN_DELIVERY',code:'ADMIN_FAILED',runId:`incident-${row.id}`,details:{reason:message,failed:1}});
