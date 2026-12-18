@@ -78,8 +78,10 @@ jobs:
           set -euo pipefail
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           zip="PitchReserve-$GITHUB_REF_NAME-win-x64.zip"
+          echo 'Verify tag target'
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
-          test "$(sha256sum "$zip")" = "$(cat SHA256SUMS.txt)"
+          echo 'Verify archive digest and exact filename'
+          sha256sum "$zip" | cmp - SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" "$zip" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Pitch Reserve $GITHUB_REF_NAME · Windows x64" \

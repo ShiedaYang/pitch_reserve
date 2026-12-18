@@ -75,7 +75,8 @@ try {
     [IO.Compression.ZipFile]::CreateFromDirectory($stage,"$tmp/$name",[IO.Compression.CompressionLevel]::Optimal,$false)
     $hash = (Get-FileHash -LiteralPath "$tmp/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
     Copy-Item -LiteralPath "$tmp/$name" -Destination "$dist/$name" -Force
-    "$hash  $name" | Set-Content -Encoding ascii -LiteralPath "$dist/SHA256SUMS.txt"
+    # Use the same byte representation on Windows and on the Linux release runner.
+    [IO.File]::WriteAllText("$dist/SHA256SUMS.txt", "$hash  $name" + [char]10, [Text.Encoding]::ASCII)
     Write-Output "Built $name ($($files.Count) verified files) SHA256 $hash"
 } finally {
     Pop-Location

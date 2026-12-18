@@ -15,7 +15,7 @@ test('Windows ZIP: Edge, isolated service, tray lifecycle, storage and integrity
   const name='PitchReserve-v'+version+'-win-x64.zip';
   const zip=join(repo,'dist',name);
   const digest=createHash('sha256').update(await readFile(zip)).digest('hex');
-  assert.equal((await readFile(join(repo,'dist/SHA256SUMS.txt'),'ascii')).trim(),digest+'  '+name);
+  assert.equal(await readFile(join(repo,'dist/SHA256SUMS.txt'),'utf8'),digest+'  '+name+'\n');
   const temp=await mkdtemp(join(tmpdir(),'pitch-zip-'));
   const dir=join(temp,'球场 便携版'),data=join(temp,'用户 数据');
   const exe=join(dir,'PitchReserve.exe'),app=join(dir,'app');

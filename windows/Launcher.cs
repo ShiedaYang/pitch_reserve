@@ -13,7 +13,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Pitch Reserve")]
 [assembly: AssemblyProduct("Pitch Reserve")]
-[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.1.1.0")]
 
 internal static class Launcher {
     const string Title = "Pitch Reserve";
@@ -48,7 +48,21 @@ internal static class Launcher {
                     return 0;
                 }
                 if (stop) return 0;
-                if (!Verify()) return Fail("程序文件校验失败。请重新下载并完整解压官方 ZIP 到空目录。");
+                using (var progress = new NotifyIcon())
+                using (var menu = new ContextMenuStrip()) {
+                    menu.Items.Add("取消启动", null, (s,e) => exit.Set());
+                    progress.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                    progress.ContextMenuStrip = menu;
+                    progress.Text = Title + " · 正在校验程序";
+                    progress.Visible = true;
+                    var check = System.Threading.Tasks.Task.Run(() => Verify());
+                    while (!check.IsCompleted) {
+                        Application.DoEvents();
+                        if (exit.WaitOne(100)) return 0;
+                    }
+                    if (exit.WaitOne(0)) return 0;
+                    if (!check.Result) return Fail("程序文件校验失败。请重新下载并完整解压官方 ZIP 到空目录。");
+                }
                 Directory.CreateDirectory(data);
                 using (var instance = new FileStream(Path.Combine(data,"launcher.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite,FileShare.None))
                     return Run(data, paused, show, exit);
